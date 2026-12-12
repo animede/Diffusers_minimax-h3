@@ -287,7 +287,19 @@ H3_LOWVRAM=1 H3_TE_PRUNE=1 H3_TE_DEVICE=cuda:1 H3_VIDEO_VAE_FP16=1 H3_KEEP_TRANS
 
 # 96GB 級(全モデル常駐、env なし)
 venv/bin/python -m uvicorn app:app --host 0.0.0.0 --port 8611
+
+# lite(名前でだけ選ぶ級。8〜16GB・RAM 8〜16GB 向け)
+H3_PROFILE=lite venv/bin/python -m uvicorn app:app --host 0.0.0.0 --port 8611
+
+# w4a8(名前でだけ選ぶ級。32GB 以上向け、creator-studio の標準の構成)
+H3_PROFILE=w4a8 venv/bin/python -m uvicorn app:app --host 0.0.0.0 --port 8611
 ```
+
+名前でだけ選べる級が 2 つある(`auto` は総 VRAM から選ぶだけで、この 2 つは選ばない)。
+
+- **`lite`**: 枝刈り + comfy-kitchen W4A8 の本体をファイルから流し、fp16 の映像 VAE を使う小さな構成。8〜16GB・RAM 8〜16GB 向け。`H3_LEAN_BLOCK=0` が条件(省メモリ版のブロック処理が枝刈り版に未対応)。キャッシュは `scripts/convert_kijai_w4a8.py` / `scripts/convert_comfy_vae_fp16.py` で作る。`H3_VRAM_LIMIT_GB` で小さいカードを模擬するときは総 VRAM が変わらないので、この級を名前で指定する。
+- **`w4a8`**: 4bit(ck-w4a8)の MV 用モデルと TE を GPU に常駐させ、FF 分割 + lean block(8192)で 32GB の上限の下に収める。32GB 以上向けで、creator-studio の標準の構成。
+- どちらも `models/vae_fp16`(`scripts/convert_comfy_vae_fp16.py` で作る fp16 の映像 VAE)があれば、それを映像 VAE として読む。無ければ公式の fp32 VAE(`vae_decoder_fp16` のキャッシュ経由)で動く。
 
 24 / 32GB 単騎でのリアルタイム会話生成(ck-w4a8 量子化 + pinned 退避)の環境変数一式と注意点は [docs/FEATURES.md](docs/FEATURES.md#2026-10-更新-24gb32gb-単騎でリアルタイム会話生成) を参照。
 
@@ -406,7 +418,7 @@ powershell -ExecutionPolicy Bypass -File .\run.ps1
 
 | 変数 | 既定 | 意味 |
 |---|---|---|
-| `H3_PROFILE` | `auto` | 主プロファイルの自動選択。`auto` は主プロファイル系の変数が未指定のときだけ総 VRAM から級を選ぶ(32GB 以下の級は turbo LoRA も ON)/ `96gb`〜`8gb` で級を強制(`H3_VRAM_LIMIT_GB` で小さいカードを模擬するときに使う)/ `off` |
+| `H3_PROFILE` | `auto` | 主プロファイルの自動選択。`auto` は主プロファイル系の変数が未指定のときだけ総 VRAM から級を選ぶ(32GB 以下の級は turbo LoRA も ON)/ `96gb`〜`8gb` で級を強制(`H3_VRAM_LIMIT_GB` で小さいカードを模擬するときに使う)/ `lite`(枝刈り + W4A8 をファイルから流す、8〜16GB 向け)/ `w4a8`(4bit の MV 用モデルと TE を常駐、32GB 以上向け)。`lite` と `w4a8` は名前でだけ選べる / `off` |
 | `H3_LOWVRAM` | `0` | `1` = 48GB 級のフェーズ循環 / `group` = 32GB 級以下の block offload(int8 重みをブロック単位でストリーム) |
 | `H3_TRANSFORMER_QUANT` | `none` | `int8` で transformer を 66.3→34GB。`ck-w4a8` は ComfyUI の W4A8 カーネル(要 `comfy-kitchen`) |
 | `H3_TE_QUANT` | `bnb-4bit` | text_encoder の量子化(`none` は bf16 で 66.7GB) |

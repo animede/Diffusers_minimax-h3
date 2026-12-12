@@ -5201,7 +5201,8 @@ class MiniMaxH3Runner:
             from core import pruned as pruned_mod
 
             cache_dir = H3_TRANSFORMER_PREQUANT_DIR / "transformer_base_pruned_ck_w4a8"
-            if not (cache_dir / "pruned_ck_w4a8_state.pt").exists():
+            if not ((cache_dir / "pruned_ck_w4a8_state.pt").exists()
+                    or (cache_dir / "pruned_ck_w4a8_state.safetensors").exists()):
                 raise RuntimeError(
                     f"ck-w4a8 base のキャッシュがありません: {cache_dir}。"
                     "scripts/convert_kijai_w4a8.py で "
@@ -5259,6 +5260,9 @@ class MiniMaxH3Runner:
             n = self._apply_turbo_lora_checkpoint(self._pipe.transformer, is_ref=False)
             self._turbo_lora_wrapped = True
             logger.info("H3_TURBO_LORA=1: applied turbo LoRA (%d layers wrapped), FBC force-disabled", n)
+        # 常駐の読み込みでも、H3_FF_CHUNK / H3_ATTN_Q_CHUNK / H3_LEAN_BLOCK が指定されていれば当てる(32GB の上限下の
+        # 常駐構成用。auto は group 以外では 0 なので、指定が無ければ何もしない)
+        self._apply_memory_splits(self._pipe.transformer, "transformer", "resident")
         if H3_ATTN_BACKEND:
             self._pipe.transformer.set_attention_backend(H3_ATTN_BACKEND)
             logger.info("transformer attention backend set to %r", H3_ATTN_BACKEND)
@@ -5524,6 +5528,29 @@ class MiniMaxH3Runner:
             count += 1
         return count
 
+    def _apply_memory_splits(self, module, label: str, where: str) -> None:
+        """FF 分割(H3_FF_CHUNK)→ クエリ分割(H3_ATTN_Q_CHUNK)→ lean block(H3_LEAN_BLOCK + shrink_prologue)の順に
+        transformer へ当てる(group の読み込みと常駐の読み込みの共通部。各適用は冪等なので二重に当たらない)。
+        auto の値は group 以外では 0 のままなので、常駐で効くのは H3_PROFILE=w4a8 か明示の環境変数のときだけ。
+        `label` はログ用の名前(transformer / transformer_ref)、`where` は読み込みの種類(group / resident)。"""
+        suffix = "" if where == "group" else f" [{where}]"
+        if H3_FF_CHUNK:
+            logger.info("%s: feed-forward chunked by %d tokens on %d blocks (H3_FF_CHUNK)%s",
+                        label, H3_FF_CHUNK, self._apply_ff_chunk(module, H3_FF_CHUNK), suffix)
+        if H3_ATTN_Q_CHUNK:
+            from core import attnchunk
+
+            logger.info("%s: attention query-chunked by %d tokens on %d blocks (H3_ATTN_Q_CHUNK)%s",
+                        label, H3_ATTN_Q_CHUNK, attnchunk.enable(module, H3_ATTN_Q_CHUNK), suffix)
+        if H3_LEAN_BLOCK:
+            from core import leanblock
+
+            logger.info("%s: lean block forward, %d tokens per chunk, head groups %s, on %d blocks "
+                        "(H3_LEAN_BLOCK, H3_ATTN_HEAD_GROUPS)%s", label, H3_LEAN_BLOCK, _H3_ATTN_HEAD_GROUPS_RAW,
+                        leanblock.enable(module, H3_LEAN_BLOCK, H3_ATTN_HEAD_GROUPS), suffix)
+            logger.info("%s: patch embeddings rounded to %s at %s (no fp32 copies held during the blocks)%s",
+                        label, module.context_embedder.weight.dtype, leanblock.shrink_prologue(module), suffix)
+
     def _release_block_streamer(self, name: str) -> None:
         streamers = getattr(self, "_block_streamers", None) or {}
         for key in (name, name + ":refiner"):
@@ -5691,22 +5718,7 @@ class MiniMaxH3Runner:
             logger.info("H3_TURBO_LORA=1 (group): applied turbo LoRA on CPU before the block streamer "
                         "(%d layers wrapped), FBC force-disabled", n)
         self._attach_group_offload(self._pipe.transformer, "transformer")
-        if H3_FF_CHUNK:
-            logger.info("transformer: feed-forward chunked by %d tokens on %d blocks (H3_FF_CHUNK)",
-                        H3_FF_CHUNK, self._apply_ff_chunk(self._pipe.transformer, H3_FF_CHUNK))
-        if H3_ATTN_Q_CHUNK:
-            from core import attnchunk
-
-            logger.info("transformer: attention query-chunked by %d tokens on %d blocks (H3_ATTN_Q_CHUNK)",
-                        H3_ATTN_Q_CHUNK, attnchunk.enable(self._pipe.transformer, H3_ATTN_Q_CHUNK))
-        if H3_LEAN_BLOCK:
-            from core import leanblock
-
-            logger.info("transformer: lean block forward, %d tokens per chunk, head groups %s, on %d blocks "
-                        "(H3_LEAN_BLOCK, H3_ATTN_HEAD_GROUPS)", H3_LEAN_BLOCK, _H3_ATTN_HEAD_GROUPS_RAW,
-                        leanblock.enable(self._pipe.transformer, H3_LEAN_BLOCK, H3_ATTN_HEAD_GROUPS))
-            logger.info("transformer: patch embeddings rounded to %s at %s (no fp32 copies held during the blocks)",
-                        self._pipe.transformer.context_embedder.weight.dtype, leanblock.shrink_prologue(self._pipe.transformer))
+        self._apply_memory_splits(self._pipe.transformer, "transformer", "group")
         self._transformer_loaded = True
         self._active_variant = "t2va"
         if H3_ATTN_BACKEND:
@@ -5989,6 +6001,8 @@ class MiniMaxH3Runner:
             )
         self._transformer_ref_loaded = True
         self._active_variant = "ref2va"
+        # 常駐の読み込みでも分割を当てる(base 側と同じ。指定が無ければ何もしない)
+        self._apply_memory_splits(self._pipe_ref.transformer_ref, "transformer_ref", "resident")
         if H3_PRUNED_COMPILE:
             # キャッシュ保存より後・turbo LoRA wrap(遅延、初回 turbo リクエスト)より前。
             import sys as _sys
@@ -6127,22 +6141,7 @@ class MiniMaxH3Runner:
             logger.info("H3_TURBO_LORA=1 (group): applied turbo LoRA on CPU before the block streamer "
                         "(transformer_ref, %d layers wrapped), FBC force-disabled", n)
         self._attach_group_offload(self._pipe_ref.transformer_ref, "transformer_ref")
-        if H3_FF_CHUNK:
-            logger.info("transformer_ref: feed-forward chunked by %d tokens on %d blocks (H3_FF_CHUNK)",
-                        H3_FF_CHUNK, self._apply_ff_chunk(self._pipe_ref.transformer_ref, H3_FF_CHUNK))
-        if H3_ATTN_Q_CHUNK:
-            from core import attnchunk
-
-            logger.info("transformer_ref: attention query-chunked by %d tokens on %d blocks (H3_ATTN_Q_CHUNK)",
-                        H3_ATTN_Q_CHUNK, attnchunk.enable(self._pipe_ref.transformer_ref, H3_ATTN_Q_CHUNK))
-        if H3_LEAN_BLOCK:
-            from core import leanblock
-
-            logger.info("transformer_ref: lean block forward, %d tokens per chunk, head groups %s, on %d blocks "
-                        "(H3_LEAN_BLOCK, H3_ATTN_HEAD_GROUPS)", H3_LEAN_BLOCK, _H3_ATTN_HEAD_GROUPS_RAW,
-                        leanblock.enable(self._pipe_ref.transformer_ref, H3_LEAN_BLOCK, H3_ATTN_HEAD_GROUPS))
-            logger.info("transformer_ref: patch embeddings rounded to %s at %s (no fp32 copies held during the blocks)",
-                        self._pipe_ref.transformer_ref.context_embedder.weight.dtype, leanblock.shrink_prologue(self._pipe_ref.transformer_ref))
+        self._apply_memory_splits(self._pipe_ref.transformer_ref, "transformer_ref", "group")
         self._transformer_ref_loaded = True
         self._active_variant = "ref2va"
         if H3_ATTN_BACKEND:
@@ -7059,22 +7058,34 @@ class MiniMaxH3Runner:
         """
         meta_path = cache_dir / "meta.json"
         config_path = cache_dir / "config.json"
-        if not (meta_path.exists() and config_path.exists()):
+        # 配布版(Kijai)の変換物: scripts/convert_kijai_w4a8.py は meta.json を書かない(meta は torch の版や HF キャッシュの
+        # パスを含み、変換側で一致させられない)。meta.json が無く、source.json(変換物の印)と ck-w4a8 の safetensors が
+        # あるときは、変換物として受け入れる(meta の不一致など、これ以外の条件の扱いは従来どおり)。
+        converted = (
+            not meta_path.exists() and config_path.exists()
+            and (cache_dir / "source.json").is_file()
+            and H3_PRUNED_QUANT == "ck-w4a8"
+            and (cache_dir / "pruned_ck_w4a8_state.safetensors").is_file()
+        )
+        if not (converted or (meta_path.exists() and config_path.exists())):
             return False
-        try:
-            saved_meta = json.loads(meta_path.read_text())
-        except Exception:
-            logger.warning("pruned 量子化済みキャッシュの meta.json が壊れています、"
-                           "通常経路へフォールバック: %s", cache_dir)
-            return False
-        current_meta = self._transformer_prequant_metadata(pruned=True)
-        if saved_meta != current_meta:
-            logger.info(
-                "pruned 量子化済みキャッシュのメタデータが現在の設定と不一致のため無効"
-                "扱いにします: %s\n保存済み=%s\n現在=%s",
-                cache_dir, saved_meta, current_meta,
-            )
-            return False
+        if converted:
+            logger.info("pruned 量子化済みキャッシュを配布版の変換物として読む(meta.json なし、source.json あり): %s", cache_dir)
+        else:
+            try:
+                saved_meta = json.loads(meta_path.read_text())
+            except Exception:
+                logger.warning("pruned 量子化済みキャッシュの meta.json が壊れています、"
+                               "通常経路へフォールバック: %s", cache_dir)
+                return False
+            current_meta = self._transformer_prequant_metadata(pruned=True)
+            if saved_meta != current_meta:
+                logger.info(
+                    "pruned 量子化済みキャッシュのメタデータが現在の設定と不一致のため無効"
+                    "扱いにします: %s\n保存済み=%s\n現在=%s",
+                    cache_dir, saved_meta, current_meta,
+                )
+                return False
         if progress:
             progress.update(
                 phase="loading_transformer",

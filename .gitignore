@@ -17,3 +17,4 @@ config.local.env
 
 # 内蔵 LLM 用のビルド済み llama-server(core/local_llm.py が取得)
 tools/
+/models

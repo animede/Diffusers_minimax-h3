@@ -420,6 +420,7 @@ class CKW4A8Linear(torch.nn.Linear):
         del w
         return new
 
+    @torch._dynamo.disable  # 2026-12-06: ck の cuda バックエンドは __dlpack__ 経由で dynamo が追えない(H3_BLOCK_COMPILE=1 で起動不能)。compile 無効時は no-op。
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         import comfy_kitchen as ck
 

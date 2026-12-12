@@ -9,6 +9,9 @@ DEVICE 定義の直後)。入れ方は `os.environ.setdefault` なので、明�
 - `H3_PROFILE=96gb|80gb|48gb|32gb|16gb|8gb`: その級を強制(指定済みの変数はそのまま)。
 - `H3_PROFILE=lite`: 名前でだけ選べる級(`NAMED_TIERS`)。枝刈り W4A8 + fp16 VAE をファイルから流す小さな構成。
   `H3_VRAM_LIMIT_GB` で小さいカードを模擬するときは総 VRAM が変わらないので、こちらで級を指定する。
+- `H3_PROFILE=w4a8`: 名前でだけ選べる級。32GB 以上向けで、4bit(ck-w4a8)の MV 用モデル(transformer_ref)と TE を GPU に
+  常駐させ、FF 分割 + lean block(8192)で 32GB の上限の下に収める。creator-studio の「標準・高速」用。
+  Windows の自動の VRAM 上限の余白は 2.7GB(CUDA の文脈 + 画面表示の分)。根拠: story-studio の docs/probe-ii-creator-fast-20261212.md。
 - `H3_PROFILE=off`: 何もしない。
 
 級の中身は README の「VRAM 級別の起動例」と同じ(group 級は turbo LoRA も既定で ON、下の _TURBO 参照)。別途、`H3_ATTN_BACKEND` が未指定で既定の sage が
@@ -65,13 +68,37 @@ def _lite_env() -> dict:
         "H3_W4A8_GROUP_EXPERIMENT": "1", "H3_GROUP_STREAM": "own", "H3_GROUP_STREAM_HOST": "file",
         "H3_GROUP_STREAM_UNITS": "block", "H3_LEAN_BLOCK": "0", "H3_FF_CHUNK": "1024",
     }
-    vae = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models", "vae_fp16")
-    if os.path.isfile(os.path.join(vae, "config.json")):
-        env["H3_VIDEO_VAE_DIR"] = vae       # 無ければ公式の fp32 VAE(vae_decoder_fp16 のキャッシュ経由)で動く
+    env.update(_fp16_vae_env())
     return env
 
 
-NAMED_TIERS = {"lite": _lite_env}
+def _fp16_vae_env() -> dict:
+    """models/vae_fp16(unsloth の fp16 の映像 VAE を scripts/convert_comfy_vae_fp16.py で変換したもの、5.2GB)があれば、それを読む。
+    公式の fp32 を fp16 にしたものと全 703 テンソルがビット一致し、H3_VIDEO_VAE_FP16=1 の級では出力も全コマ一致する
+    (story-studio のプローブ II の VF、2026-12-12)。無ければ公式の fp32 VAE(vae_decoder_fp16 のキャッシュ経由)で動く。"""
+    vae = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models", "vae_fp16")
+    return {"H3_VIDEO_VAE_DIR": vae} if os.path.isfile(os.path.join(vae, "config.json")) else {}
+
+
+def _w4a8_env() -> dict:
+    """w4a8: 4bit の MV 用モデル + TE を GPU に常駐(32GB 以上向け、creator-studio の「標準・高速」)。
+    根拠はプローブ II(story-studio の docs/probe-ii-creator-fast-20261212.md)。32GB の上限の下では FeedForward が
+    メモリ不足になるので、常駐でも FF 分割 + lean block を当てる(H3_FF_CHUNK / H3_LEAN_BLOCK を明示。auto は group だけ)。
+    余白 2.7GB は CUDA の文脈(約 0.8GiB)+ 画面表示(約 1.5GiB)の分(Windows の自動の上限、5090 なら 31.46GB)。"""
+    return {
+        **_fp16_vae_env(),
+        "H3_LOWVRAM": "1", "H3_TE_PRUNE": "1", "H3_VIDEO_VAE_FP16": "1", "H3_TRANSFORMER_QUANT": "ck-w4a8",
+        "H3_PRUNED": "1", "H3_KEEP_REF2VA": "1", "H3_TE_DIET": "1", "H3_VAE_SPLIT": "1",
+        "H3_REF_PREFIX_CACHE_SINGLE": "1", "H3_REF_PREFIX_PARK": "1", "H3_TE_STREAM": "1", "H3_VAE_PINNED": "1",
+        "H3_PRUNED_QUANT": "ck-w4a8", "H3_PRUNED_COMPILE": "0", "H3_BLOCK_COMPILE": "0",
+        "H3_TURBO_LORA": "1", "H3_TURBO_LORA_FILE": "minimax_h3_ref2v_turbo_8step_v1.0_768p_bf16.safetensors",
+        "H3_TURBO_LORA_FILE_BASE": "minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors",
+        "H3_TURBO_STEPS_DEFAULT": "4", "H3_FL2VA_KEEP_TE": "1", "H3_REF_IMAGE_SHORT_EDGE": "2048",
+        "H3_LEAN_BLOCK": "8192", "H3_FF_CHUNK": "8192", "H3_VRAM_AUTO_CAP_MARGIN_GB": "2.7",
+    }
+
+
+NAMED_TIERS = {"lite": _lite_env, "w4a8": _w4a8_env}
 
 INFO: dict = {"mode": "unapplied"}
 
