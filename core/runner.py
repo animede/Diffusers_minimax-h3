@@ -1631,6 +1631,36 @@ if H3_VAE_DECODER_RESIDENT not in ("auto", "1", "0"):
 # プールが 2.6GB まで膨らむ(RTX 3050 6GB の実測)ので、その膨らみ(約 1.7GB)を見込まないと物理 VRAM を越えて退避する。
 H3_VAE_DECODER_RESIDENT_MARGIN_GB = float(os.environ.get("H3_VAE_DECODER_RESIDENT_MARGIN_GB", "").strip()
                                           or ("2.5" if sys.platform == "win32" else "1.0"))
+# デコードで、1 クリップ分のタイルを何個かまとめてデコーダに 1 回で通す(2026-12-15)。
+# 元(diffusers)は 1 タイルずつ通すので、デコーダのブロックを流している構成では、タイルの数だけブロックを GPU へ送り直す
+# (768x448・5 秒で 8 タイル × 7 クリップ = 56 回、1 回 3.9GiB)。RAM 16GB の PC では、デコードを始めるときの RAM の空きが
+# 流す重みより少ないと、毎回ディスクから読み直しになる(RTX 4060 Laptop 8GB / RAM 16GB の実測: 空き 3.7GiB 以上の 6 回は
+# 43〜64 秒、3.1GiB 以下の 3 回は 113〜115 秒 = 1 回 2 秒。設定には関係なく起きる)。まとめると送り直す回数が減って、読みが
+# デコーダの計算(1 タイル 約 0.8 秒)の陰に隠れる(同じ PC で 4 個ずつ・8 個ずつとも 4 回すべて 43〜44 秒)。計算が速い GPU
+# では、送り直しの時間そのものが減る(RTX PRO 5000 を 8GB 相当に絞った模擬で 30.6 → 9.4 秒。上限を 8 個にすると 5.8 秒)。
+# デコーダを GPU に置き切れる構成では効果が無いので、まとめない。
+#   auto (既定) file モードで常駐ブロックを決めるとき(H3_VAE_DECODER_RESIDENT が 0 以外)に、空き VRAM から個数も決める。
+#               まとめる 1 個ごとに活性のぶん(VAE_TILE_ACT_GIB)常駐を減らし、1 クリップで GPU へ送る量
+#               (通す回数 × 流すブロック数)が最小になる組を選ぶ(plan_vae_tile_batch)。置き切れるなら 1 個ずつのまま。
+#   0 / 1      まとめない(従来どおり。出力は 1 ビットも変わらない)
+#   N (2 以上)  どの構成でも最大 N 個ずつ(検証用。VRAM の見積もりは、file モードの常駐ブロックの計算にだけ入る)
+# まとめた出力は、1 個ずつ通した出力と丸めの範囲で違う(fp16 の行列積の経路の差)。2026-12-15 の実測(RTX PRO 5000、実写の絵から
+# 作った潜在、768x448、圧縮前の出力を 8 ビットにして比較): 2・4・8 個ずつとも PSNR 66.6dB、違う値は全体の 1.4%、差は最大 1 階調。
+# fp32 では 95dB(差 0.00001)なので、計算の中身は同じ。fp16 と fp32 の差そのもの(63.3dB、最大 7 階調)より小さい。
+# mp4 にしたあとの動画どうしは 43.5dB になるが、x264 が 1 階調の差を広げるためで、圧縮そのものの誤差(40.2dB)より小さい。
+# 個数によって丸めが変わることもある(2 個と 4 個は一致、4 個と 8 個は 68dB)。タイルの形がそろわないときは、元の処理に任せる。
+H3_VAE_TILE_BATCH = os.environ.get("H3_VAE_TILE_BATCH", "auto").strip().lower() or "auto"
+if H3_VAE_TILE_BATCH != "auto" and not H3_VAE_TILE_BATCH.isdigit():
+    raise ValueError(f"H3_VAE_TILE_BATCH must be 'auto' or a non-negative integer, got {H3_VAE_TILE_BATCH!r}")
+# auto が選ぶ個数の上限(既定 4)。8 個ずつは、割り当ての最大は増えないのに torch のプールが VRAM の上限まで膨らむ
+# (RTX 4060 Laptop: 専用メモリの最大が 1 個ずつ 5871 / 4 個ずつ 6317 / 8 個ずつ 6777 MiB = 上限。8GB 相当の模擬: デコードの間の
+# プロセスの使用量が、1 個ずつ 4.6〜4.8 / 4 個ずつ 4.5〜4.7 / 8 個ずつ 6.4GB = 上限)。計算で決まる GPU(4060 Laptop)では 4 個と
+# 8 個で時間が変わらないので、余裕の残る 4 にする
+H3_VAE_TILE_BATCH_MAX = max(1, int(os.environ.get("H3_VAE_TILE_BATCH_MAX", "4").strip() or "4"))
+# タイルを 1 個まとめるごとに増える VRAM の見積もり(GiB)。デコーダを置き切って測った割り当ての最大(2026-12-15、768x448、fp16):
+# 1 個ずつ 5.09 / 2 個 5.35 / 4 個 5.68 / 8 個 6.25GiB = 増え方は 1 個あたり 0.17〜0.26GiB。RTX 4060 Laptop(Windows)の
+# 専用メモリの最大は 5871 / 6317(4 個)/ 6777 MiB(8 個)で、1 個あたり 0.11〜0.15GiB(プールの余りに入るぶん小さく見える)。
+VAE_TILE_ACT_GIB = 0.2
 if H3_GROUP_STREAM_VAE not in ("auto", "1", "0"):
     raise ValueError(f"H3_GROUP_STREAM_VAE must be 'auto', '1' or '0', got {H3_GROUP_STREAM_VAE!r}")
 H3_GROUP_STREAM_VAE_FREE_GB = float(os.environ.get("H3_GROUP_STREAM_VAE_FREE_GB", "8").strip() or "8")
@@ -2216,6 +2246,132 @@ def _patch_vae_smallclip_decode() -> None:
 
 if H3_VAE_SMALLCLIP_FIX:
     _patch_vae_smallclip_decode()
+
+
+def vae_tiles_per_clip(vae, latent_shape) -> int:
+    """このデコードで、1 クリップが何タイルに分かれるか(タイル分割が無効・数えられないときは 1)。"""
+    try:
+        if not getattr(vae, "use_tiling", False):
+            return 1
+        ratio = vae.spatial_compression_ratio
+        rows = len(vae._split_tiles(int(latent_shape[-2]) * ratio, vae.tile_sample_min_height,
+                                    vae.tile_sample_min_overlap_height)[0])
+        cols = len(vae._split_tiles(int(latent_shape[-1]) * ratio, vae.tile_sample_min_width,
+                                    vae.tile_sample_min_overlap_width)[0])
+        return max(1, rows * cols)
+    except Exception:  # noqa: BLE001
+        return 1
+
+
+def plan_vae_tile_batch(tiles: int, n_blocks: int, resident_gib: float, per_block_gib: float, setting: str = "auto",
+                        max_batch: Optional[int] = None, tile_act_gib: Optional[float] = None) -> tuple[int, int]:
+    """file モードのデコードで、(GPU に置くブロック数 k, タイルをまとめる個数 b) を決める。
+
+    resident_gib は、1 個ずつ通すときに常駐ブロックへ回せる VRAM(空き − 活性 − 出力 − 余裕)。タイルを 1 個まとめるごとに
+    活性が tile_act_gib 増えるので、そのぶん常駐を減らす(タイル 1 個 0.2GiB = 常駐 1.6 ブロックぶん)。常駐は「1 回に送る量」を、
+    まとめは「送る回数」を減らす。1 クリップで GPU へ送る量 = 通す回数 ceil(tiles / b) × 流すブロック数 (n_blocks − k) が
+    最小になる組を選び、同点なら b の小さい方(常駐の多い方)にする。
+
+    setting: "auto" / "0"・"1"(まとめない。k は従来の式と同じ)/ "N"(N 個ずつに固定。入らなくても N を守り、k を 0 にする)。
+    max_batch / tile_act_gib を省くと、H3_VAE_TILE_BATCH_MAX / VAE_TILE_ACT_GIB。
+    """
+    max_batch = H3_VAE_TILE_BATCH_MAX if max_batch is None else max_batch
+    tile_act_gib = VAE_TILE_ACT_GIB if tile_act_gib is None else tile_act_gib
+    tiles, n_blocks = max(1, int(tiles)), max(0, int(n_blocks))
+
+    def blocks_for(gib: float) -> int:
+        return min(n_blocks, max(0, int(gib / per_block_gib))) if per_block_gib > 0 else 0
+
+    if setting != "auto":
+        b = min(tiles, max(1, int(setting or 1)))
+        return blocks_for(resident_gib - (b - 1) * tile_act_gib), b
+    best = (blocks_for(resident_gib), 1)
+    best_cost = tiles * (n_blocks - best[0])
+    for b in range(2, min(tiles, max(1, int(max_batch))) + 1):
+        left = resident_gib - (b - 1) * tile_act_gib
+        if left < 0:
+            break
+        k = blocks_for(left)
+        cost = -(-tiles // b) * (n_blocks - k)
+        if cost < best_cost:
+            best, best_cost = (k, b), cost
+    return best
+
+
+# diffusers f37ab93(requirements.txt が固定している版)の AutoencoderKLMiniMaxH3._decode_clip の本文の指紋。
+# タイルをまとめる版は、この関数の写しをもとに書いてあるので、中身が違う版には入れない(入れると結果を壊しかねない)。
+_VAE_DECODE_CLIP_SHA = "f0703fcdb5917062e0dd666f25ee0616fab5f0bc0758692b7b10ef6b647dc64a"
+# 個数を決めていない VAE(file モード以外・別 GPU のデコード用など)が使う個数。N を明示したときだけ N、ほかは 1(まとめない)
+_VAE_TILE_BATCH_DEFAULT = int(H3_VAE_TILE_BATCH) if H3_VAE_TILE_BATCH.isdigit() and int(H3_VAE_TILE_BATCH) >= 2 else 1
+
+
+def _function_source_sha(func) -> str:
+    """関数の本文の指紋(行末の空白と改行コードの違いは無視する)。本文を読めなければ空文字。"""
+    import inspect
+
+    try:
+        text = "\n".join(line.rstrip() for line in inspect.getsource(func).splitlines())
+    except (OSError, TypeError):
+        return ""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _patch_vae_tile_batch_decode() -> bool:
+    """`AutoencoderKLMiniMaxH3._decode_clip()` を、タイルを何個かまとめてデコーダに通せる版に差し替える。入れたら True。
+
+    元の実装は、1 クリップを 256px のタイルに分け、1 タイルずつ `decoder(post_quant_conv(tile))` に通してから貼り合わせる。
+    差し替えた版は、VAE に `_h3_tile_batch`(個数)が付いていて 2 以上のときだけ、同じタイルを個数ずつ `torch.cat` して
+    1 回で通す。タイルの切り方(`_split_tiles`)と貼り合わせ(`_stitch_tiles`)は元の関数をそのまま呼ぶ。デコーダは試料ごとに
+    独立(RMSNorm・試料内の注意・登録トークン)なので、まとめても計算の中身は同じで、出力の差は丸めの範囲に収まる
+    (fp32 で 95dB、fp16 で 66.6dB・最大 1 階調。H3_VAE_TILE_BATCH のコメント参照)。
+    個数が 1(既定)・タイル分割が無効・タイルが 1 個・形がそろわないときは、元の実装へそのまま渡す(出力は 1 ビットも
+    変わらない)。個数は、file モードのデコードの入口(`_vae_ensure_file_streamer`)がデコードごとに決める。
+
+    venv の diffusers 本体は変更しない(このプロジェクトの決まり)。元の関数の本文が確かめた版(f37ab93)と違えば入れない。
+    idempotent: 差し替え済みなら何もしない。`_patch_vae_smallclip_decode()` の小クリップの経路も、ここを通る。
+    """
+    from diffusers.models.autoencoders.autoencoder_kl_minimax_h3 import AutoencoderKLMiniMaxH3
+
+    orig_decode_clip = AutoencoderKLMiniMaxH3._decode_clip
+    if getattr(orig_decode_clip, "_h3_tile_batch_patched", False):
+        return True
+    sha = _function_source_sha(orig_decode_clip)
+    if sha != _VAE_DECODE_CLIP_SHA:
+        logger.warning("H3_VAE_TILE_BATCH=%s: AutoencoderKLMiniMaxH3._decode_clip is not the verified version (diffusers "
+                       "f37ab93; source sha %s), so tiles are decoded one at a time as before", H3_VAE_TILE_BATCH, sha[:12] or "?")
+        return False
+
+    def _decode_clip_tile_batch(self, z: torch.Tensor) -> torch.Tensor:
+        n = int(getattr(self, "_h3_tile_batch", _VAE_TILE_BATCH_DEFAULT) or 1)
+        if n <= 1 or not self.use_tiling:
+            return orig_decode_clip(self, z)
+        ratio = self.spatial_compression_ratio
+        y_indices, y_lengths, y_overlaps = self._split_tiles(
+            z.shape[-2] * ratio, self.tile_sample_min_height, self.tile_sample_min_overlap_height)
+        x_indices, x_lengths, x_overlaps = self._split_tiles(
+            z.shape[-1] * ratio, self.tile_sample_min_width, self.tile_sample_min_overlap_width)
+        tiles = [z[..., i_pos // ratio: i_pos // ratio + i_len // ratio, j_pos // ratio: j_pos // ratio + j_len // ratio]
+                 for i_pos, i_len in zip(y_indices, y_lengths) for j_pos, j_len in zip(x_indices, x_lengths)]
+        if len(tiles) < 2 or len({t.shape for t in tiles}) != 1:
+            return orig_decode_clip(self, z)
+        decoded = []
+        for start in range(0, len(tiles), n):
+            out = self.decoder(self.post_quant_conv(torch.cat(tiles[start:start + n], dim=0)))
+            decoded.extend(out.split(z.shape[0], dim=0))
+        cols = len(x_indices)
+        rows = [decoded[i * cols:(i + 1) * cols] for i in range(len(y_indices))]
+        return self._stitch_tiles(rows, y_overlaps, x_overlaps)
+
+    _decode_clip_tile_batch._h3_tile_batch_patched = True
+    _decode_clip_tile_batch._h3_tile_batch_original = orig_decode_clip
+    AutoencoderKLMiniMaxH3._decode_clip = _decode_clip_tile_batch
+    logger.info("patched AutoencoderKLMiniMaxH3._decode_clip with tile batching (H3_VAE_TILE_BATCH=%s, max %d)",
+                H3_VAE_TILE_BATCH, H3_VAE_TILE_BATCH_MAX)
+    return True
+
+
+# 差し替えが入ったときだけ、個数を決める側(plan_vae_tile_batch)にも設定を渡す。入らなければ "0"(従来どおり)
+_VAE_TILE_BATCH_ACTIVE = H3_VAE_TILE_BATCH if H3_VAE_TILE_BATCH not in ("0", "1") and _patch_vae_tile_batch_decode() else "0"
 
 
 # 既定 ON: ref2va バッチ (`generate_ref_batch`) の参照プレフィックス KV キャッシュ共有。
@@ -4947,6 +5103,9 @@ class MiniMaxH3Runner:
             out_gib = 2.0
         need = 4.5 + 2.0 + 2 * out_gib
         budget = filestream.host_cache_budget_gb()
+        # タイルをまとめる個数(H3_VAE_TILE_BATCH)。常駐ブロックを決める下の経路で、空き VRAM から一緒に決める
+        tiles = vae_tiles_per_clip(vae, z.shape)
+        tile_batch = min(tiles, _VAE_TILE_BATCH_DEFAULT) if _VAE_TILE_BATCH_ACTIVE != "0" else 1
         # 2026-11-18: VRAM に収まるならデコーダ全体(4.5GiB)をデコードの間だけ GPU に置く(読みは 1 回、出力は同じ)。
         # タイルごとに 36 ブロックを送り直す方式は 768²・5 秒で約 150 パスになり、RAM 16GB の PC ではホスト側の転送が
         # デコード時間の大半だった(RTX 4060 Laptop で実測)。空きは H3_VRAM_LIMIT_GB の上限も考慮する。
@@ -4973,10 +5132,15 @@ class MiniMaxH3Runner:
             per_block = 4.5 / max(len(blocks), 1)
             act_gib = 0.5      # デコード 1 タイルの活性(実測: 常駐 4.5 + 活性・出力 1.34GiB、出力 1.0 込み)
             resident_budget = free_gib - act_gib - out_gib - H3_VAE_DECODER_RESIDENT_MARGIN_GB
-            k = len(blocks) if H3_VAE_DECODER_RESIDENT == "1" else min(len(blocks), max(0, int(resident_budget / per_block)))
+            if H3_VAE_DECODER_RESIDENT == "1":
+                k = len(blocks)
+            else:
+                # まとめる個数と一緒に決める(まとめるぶんの活性は、常駐に回す量から引く。"0" なら従来の式と同じ)
+                k, tile_batch = plan_vae_tile_batch(tiles, len(blocks), resident_budget, per_block, _VAE_TILE_BATCH_ACTIVE,
+                                                    H3_VAE_TILE_BATCH_MAX)
             # 見積もりの k は上限。実際に載せる間はドライバの空きを見て、活性 + 出力 + 余裕を下回る手前で止める
             # (torch が抱えた領域が断片化で使えない場合の保険。Windows の 6GB で退避して遅くなった)。
-            floor = act_gib + out_gib + H3_VAE_DECODER_RESIDENT_MARGIN_GB
+            floor = act_gib + (tile_batch - 1) * VAE_TILE_ACT_GIB + out_gib + H3_VAE_DECODER_RESIDENT_MARGIN_GB
             if k > 0:
                 resident = filestream.ResidentLoader(
                     blocks[:k], DEVICE, names_root=vae, files=self._vae_cache_files, label="vae.decoder[:%d]" % k,
@@ -4987,6 +5151,7 @@ class MiniMaxH3Runner:
             if k >= len(blocks):
                 self._vae_streamer = resident
                 self._vae_streamer_transient = True
+                self._vae_set_tile_batch(vae, min(tiles, _VAE_TILE_BATCH_DEFAULT) if _VAE_TILE_BATCH_ACTIVE != "0" else 1, tiles, k)
                 logger.info("vae.decoder: resident on the GPU for this decode (usable VRAM %.1f GiB = driver free %.1f + torch "
                             "cached %.1f, output ~%.1f GiB) %s", free_gib, free_drv, cached, out_gib, self._vae_streamer.describe())
                 return
@@ -4996,12 +5161,14 @@ class MiniMaxH3Runner:
                     label="vae.decoder[%d:]" % k, drop_units=H3_GROUP_STREAM_DROP_UNITS, ring=H3_GROUP_STREAM_RING)
                 self._vae_streamer = filestream.SplitDecoder(resident, streamer)
                 self._vae_streamer_transient = True
+                self._vae_set_tile_batch(vae, tile_batch, tiles, k)
                 logger.info("vae.decoder: %d/%d blocks resident on the GPU, the rest streamed from file (usable VRAM %.1f GiB = "
                             "driver free %.1f + torch cached %.1f, output ~%.1f GiB, floor %.1f) %s", k, len(blocks), free_gib,
                             free_drv, cached, out_gib, floor, self._vae_streamer.describe())
                 return
             logger.info("vae.decoder: no room on the GPU for resident decoder blocks (usable VRAM %.1f GiB = driver free %.1f + "
                         "torch cached %.1f, output ~%.1f GiB, floor %.1f)", free_gib, free_drv, cached, out_gib, floor)
+        self._vae_set_tile_batch(vae, tile_batch, tiles, 0)
         if budget >= need and sys.platform != "win32":
             # Windows ではデコーダ 4.5GB のピン留めが病的に遅い(_group_stream_host_hint のコメント参照)ので file 経路に落とす
             self._vae_streamer = _bs.BlockStreamer(
@@ -5015,10 +5182,21 @@ class MiniMaxH3Runner:
                 vae.decoder.transformer_blocks, DEVICE, root=vae.decoder, names_root=vae,
                 files=self._vae_cache_files, label="vae.decoder", drop_units=H3_GROUP_STREAM_DROP_UNITS,
                 ring=H3_GROUP_STREAM_RING)
-            self._vae_streamer_transient = False
+            # タイルをまとめる設定のときは、個数をデコードごとに空き VRAM で決め直すので、毎回作り直す(SplitDecoder と同じ)
+            self._vae_streamer_transient = _VAE_TILE_BATCH_ACTIVE != "0"
             logger.info("vae.decoder: file streamer for this decode (RAM budget %.1f GiB, pinned needs %.1f%s, output ~%.1f GiB) %s",
                         budget, need, "; pinned not used on Windows" if sys.platform == "win32" else "", out_gib,
                         self._vae_streamer.describe())
+
+    def _vae_set_tile_batch(self, vae, n: int, tiles: int, resident_blocks: int) -> None:
+        """このデコードでタイルを何個ずつまとめるかを VAE に伝える(`_patch_vae_tile_batch_decode` の版が読む。1 = まとめない)。"""
+        n = max(1, int(n))
+        vae._h3_tile_batch = n
+        self._vae_tile_batch_last = {"batch": n, "tiles_per_clip": int(tiles), "passes_per_clip": -(-int(tiles) // n),
+                                     "resident_blocks": int(resident_blocks)}
+        if n > 1:
+            logger.info("vae.decoder: tile batch %d for this decode (%d tiles per clip -> %d passes per clip, %d blocks resident, "
+                        "H3_VAE_TILE_BATCH=%s)", n, tiles, -(-int(tiles) // n), resident_blocks, H3_VAE_TILE_BATCH)
 
     def _vae_stream_move(self, device) -> None:
         """video VAE のデコーダブロックは常にホスト(ピン留め)に置き、残り(encoder、デコーダの入出力層、
@@ -8006,6 +8184,8 @@ class MiniMaxH3Runner:
                                   and "transformer" in (getattr(self, "_block_streamers", None) or {}) else None),
             "group_stream_vae": (H3_GROUP_STREAM_VAE if getattr(self, "_vae_stream_decided", None) is None
                                  else ("on" if self._vae_stream_decided else "off")) if H3_LOWVRAM_GROUP else None,
+            "vae_tile_batch": {"setting": H3_VAE_TILE_BATCH, "active": _VAE_TILE_BATCH_ACTIVE != "0", "max": H3_VAE_TILE_BATCH_MAX,
+                               "last": getattr(self, "_vae_tile_batch_last", None)},
             "group_offload_use_stream": H3_GROUP_OFFLOAD_USE_STREAM if H3_LOWVRAM_GROUP else None,
             "group_offload_low_cpu_mem": H3_GROUP_OFFLOAD_LOW_CPU_MEM if H3_LOWVRAM_GROUP else None,
             "attn_backend": H3_ATTN_BACKEND or "default",

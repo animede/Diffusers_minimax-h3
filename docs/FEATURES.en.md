@@ -636,6 +636,31 @@ streaming source is not pinned either (the fp16 copy is used as is). The int8 we
 - The block count is decided from "driver free + torch's reserved-but-unused memory" (Linux only). Windows torch has no
   `expandable_segments`, so a few GB stay reserved after the denoise (real RTX 4060 Laptop: allocated 1.46 / reserved 3.33 GB,
   driver free 3.8 GB, so only 10/36 blocks fit at first); that memory is reused by new allocations and may be counted.
+- 2026-12-15: **tile-batched decode** (`H3_VAE_TILE_BATCH`, default auto; `plan_vae_tile_batch` / `_patch_vae_tile_batch_decode`).
+  It started from a real RTX 4060 Laptop 8GB / 16GB RAM (Windows, lite): the ref2va 768x448 5 s decode swings between 43 and 115 s
+  with the RAM that is free when the decode starts (9 decodes over two runs: 43 to 64 s in the 6 with 3.7 GiB or more free,
+  113 to 115 s at 45% GPU utilisation in the 3 with 3.1 GiB or less; it happens regardless of settings). In ref2va only 3 to 5 of
+  the 36 blocks stay resident (driver free 4.2 GiB - activations 0.5 - output 0.5 - headroom 2.5), so 3.9 GiB is streamed 56 times
+  (8 tiles x 7 clips). Windows cannot drop what it has read and the cached-open condition (weights + 1 GiB <= free RAM) is not met
+  either, so when free RAM is below the streamed weights every pass re-reads them from the NVMe (about 2 s per pass, read-bound;
+  the compute is about 0.8 s per tile). Batching cuts the number of passes and the reads hide behind the compute (with the
+  measurement-time patch, batches of 4 and of 8 took 43 to 44 s in all 4 runs, including one with 3.2 GiB free).
+  - Implementation: diffusers' `_decode_clip` is replaced by a version that `torch.cat`s the tiles in groups of the size stored on
+    the VAE (`_h3_tile_batch`); tile splitting and stitching still call the original functions, the patch is skipped when the
+    original source is not the f37ab93 one, and the venv's diffusers is not modified. `_vae_ensure_file_streamer` chooses the size
+    per decode: each extra batched tile gives up 0.2 GiB of resident blocks (one tile = 1.6 blocks), and the pair that minimises
+    what is sent to the GPU per clip (passes x streamed blocks) wins. Nothing is batched when the decoder fits on the GPU.
+  - The cap defaults to 4 (`H3_VAE_TILE_BATCH_MAX`). With 8, peak allocation does not grow but torch's pool grows to the VRAM cap
+    (4060 Laptop dedicated memory peak: 5871 one at a time / 6317 with 4 / 6777 MiB with 8; on that GPU 4 and 8 take the same time).
+  - Measured (RTX PRO 5000 capped to 8 GB with the Windows headroom of 2.5 GiB, lite): ref2va 768x448 5 s decode 30.6 -> 9.4 s
+    (batches of 4, resident 9 -> 5), next-scene total 56.4 -> 35.3 s; t2va 768² 5 s decode 58.3 -> 17.6 s, total 97.5 -> 55.1 s.
+    Process GPU memory during the decode is the same (4.5 to 4.7 GB) and peak allocation goes 3.49 -> 3.34 GB. With a cap of 8:
+    5.8 / 11.5 s, process memory at the 6.4 GB cap.
+  - Output: differs from one-at-a-time at rounding level (latent made from a real image, 768x448; before video compression, in
+    8 bits: PSNR 66.6 dB, 1.4% of values differ, by at most 1 level; 95 dB in fp32, i.e. the same computation; smaller than the
+    fp16-vs-fp32 difference itself, 63.3 dB). The mp4s differ by 43.5 dB from each other, because x264 amplifies 1-level
+    differences; that is below the codec's own error (40.2 dB).
+  - Not yet verified on a real 8GB Windows PC. `H3_VAE_TILE_BATCH=0` restores the previous behaviour.
 - The quantized cache is built beforehand with `scripts/prepare_lowvram.py` (fetches the bf16 shards one at a time,
   quantizes and deletes them; fine with 16 GB RAM). Ref2VA / Ref2I use a different set of weights, `transformer_ref/`
   (66 GB, every shard differs from `transformer`), so `--ref` also builds `transformer_ref_int8` (+32 GB). Until
