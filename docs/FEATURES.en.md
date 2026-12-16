@@ -671,6 +671,42 @@ streaming source is not pinned either (the fp16 copy is used as is). The int8 we
     The estimate of 0.2 GiB per extra tile matches the real PC (5 resident + one at a time 5861 MiB, 0 resident + batches of 4
     5871 MiB). The sample frames show the same picture as one at a time.
   - `H3_VAE_TILE_BATCH=0` restores the previous behaviour.
+- 2026-12-16: **lighter per-scene preparation** (`H3_TOKENIZER_REUSE`, default 1; the lite tier now defaults to
+  `H3_REF_LATENT_CACHE=1`). It started from the same real PC (RTX 4060 Laptop 8GB / 16GB RAM, Windows, lite, GPU at about 35 W).
+  Of the 202.9 s of a following ref2va 768x448 5 s scene, 135.3 s of denoise and 43.0 s of decode are GPU compute. Split by log
+  timestamps, the other 24.6 s are: 12.3 s reloading the TE (5.5 loading weights + 5.9 reloading the tokenizer / processor +
+  0.9 DIET, STREAM and projection), a 6.0 s window for sending the references through the VAE (from moving the VAE to the GPU to
+  moving it back; 5.4 s of it is a stretch with no log lines before the audio encode starts), and 1.7 s of prompt encoding.
+  - Tokenizer / processor: `load_components` with explicit names reloads components even when the pipeline holds them, and each
+    reload sends 34 requests to the Hub (cache revision checks; 5.9 s in all on the 4060 Laptop, 4.8 s on the dev PC). The group
+    tiers free the TE on every scene (after the prompt is encoded) and reload it after the decode for the next scene, so this was
+    paid on every scene.
+    `_ensure_tokenizer_processor` skips the load when the pipeline already holds both (the two paths that read the TE from its
+    quantized cache: `_load_text_encoder_proj` / `_load_te_from_prequant`). The tokenizer / processor are H3's own in every TE
+    configuration, neither `_free_text_encoder` nor `unload_all` removes them, and the engine never writes to them. The first load
+    after start-up is unchanged. If a load fails and leaves them as None, the next reload tries again. `H3_TOKENIZER_REUSE=0`
+    restores the previous behaviour.
+  - Reference image: `H3_REF_LATENT_CACHE=1` (a setting that exists since 2026-10-05; it keeps one encode result on the CPU, keyed
+    by the image pixels, size, seed and VAE dtype) is now the default of the lite tier. creator-studio's music videos send the same
+    character image with every scene, so it hits from the second scene on. Audio references differ per scene and are encoded every
+    time. The defaults of the other tiers are unchanged.
+  - Measured (RTX PRO 5000 capped to an 8 GB equivalent; lite, ref2va 768x448 5 s, tiles still one at a time): "other" time of a
+    following scene 11.0 -> 5.0 s. TE reload 5.5 -> 0.7 s (Hub requests 35 / 5.0 s -> 1 / 0.2 s; the remaining one is the revision
+    check of the MV model, which is reloaded per scene), the VAE window for the references 1.7 -> 0.5 s. Total of a following scene
+    56.4 -> 50.6 s; together with tile-batched decode 56.4 -> 29.7 s. "Other" time of the first scene after start-up:
+    18.6 -> 13.3 s (the requests of the first load remain).
+  - Output: for all three scenes the sha256 of the mp4 file equals the one before the change (including the third scene, which has
+    the same prompt and seed as the first and reuses the reference encode). With tile batching on as well, a scene that reuses the
+    encode and one that computes it also produce the same file.
+  - Not yet verified on a real 8GB Windows PC. Expected from its logs: about 11 s per following scene (5.9 s of requests + about
+    5 s of reference-image encode).
+  - Not included: the TE weight load itself (5.5 s on the 4060 Laptop, 0.7 s on the dev PC). It reads the 2.85 GiB cache and puts
+    it on the GPU; then STREAM replaces the 1.90 GiB of language layers with file streaming and DIET moves the 0.72 GiB embedding
+    table back to the CPU, so only 0.24 GB (mostly the vision side) stays on the GPU. Loading only what is needed would shorten it, but it
+    means rewriting transformers' loading path. Keeping the TE instead of freeing it (what `H3_KEEP_REF2VA` does elsewhere) does
+    not exist for the group tiers. It would remove the reload, but the decode on the 4060 Laptop sits at the edge of 3 tiles per
+    pass with 4.0 GiB of usable VRAM (`plan_vae_tile_batch(8, 36, 0.4, ...)` = (0, 3); with 0.24 GiB less it is (1, 1)), and the
+    0.72 GiB embedding table would stay in RAM, so it could slow the decode down.
 - The quantized cache is built beforehand with `scripts/prepare_lowvram.py` (fetches the bf16 shards one at a time,
   quantizes and deletes them; fine with 16 GB RAM). Ref2VA / Ref2I use a different set of weights, `transformer_ref/`
   (66 GB, every shard differs from `transformer`), so `--ref` also builds `transformer_ref_int8` (+32 GB). Until

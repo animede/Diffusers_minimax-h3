@@ -297,7 +297,7 @@ H3_PROFILE=w4a8 venv/bin/python -m uvicorn app:app --host 0.0.0.0 --port 8611
 
 名前でだけ選べる級が 2 つある(`auto` は総 VRAM から選ぶだけで、この 2 つは選ばない)。
 
-- **`lite`**: 枝刈り + comfy-kitchen W4A8 の本体をファイルから流し、fp16 の映像 VAE を使う小さな構成。8〜16GB・RAM 8〜16GB 向け。`H3_LEAN_BLOCK=0` が条件(省メモリ版のブロック処理が枝刈り版に未対応)。キャッシュは `scripts/convert_kijai_w4a8.py` / `scripts/convert_comfy_vae_fp16.py` で作る。`H3_VRAM_LIMIT_GB` で小さいカードを模擬するときは総 VRAM が変わらないので、この級を名前で指定する。
+- **`lite`**: 枝刈り + comfy-kitchen W4A8 の本体をファイルから流し、fp16 の映像 VAE を使う小さな構成。8〜16GB・RAM 8〜16GB 向け。`H3_LEAN_BLOCK=0` が条件(省メモリ版のブロック処理が枝刈り版に未対応)。キャッシュは `scripts/convert_kijai_w4a8.py` / `scripts/convert_comfy_vae_fp16.py` で作る。`H3_VRAM_LIMIT_GB` で小さいカードを模擬するときは総 VRAM が変わらないので、この級を名前で指定する。参照画像の VAE エンコードの結果は、同じ画像の次のリクエストで使い回す(`H3_REF_LATENT_CACHE=1` をこの級の既定にしている。MV のように同じキャラクター画像で場面を続けて作るとき、2 場面目から参照画像のエンコード(RTX 4060 Laptop のログで約 5 秒の区間)を省く。出力は変わらない。`H3_REF_LATENT_CACHE=0` で外せる)。
 - **`w4a8`**: 4bit(ck-w4a8)の MV 用モデルと TE を GPU に常駐させ、FF 分割 + lean block(8192)で 32GB の上限の下に収める。32GB 以上向けで、creator-studio の標準の構成。
 - どちらも `models/vae_fp16`(`scripts/convert_comfy_vae_fp16.py` で作る fp16 の映像 VAE)があれば、それを映像 VAE として読む。無ければ公式の fp32 VAE(`vae_decoder_fp16` のキャッシュ経由)で動く。
 
@@ -427,6 +427,7 @@ powershell -ExecutionPolicy Bypass -File .\run.ps1
 | `H3_TE_PROJ_QUANT` | `bnb-4bit` | 投影 TE の量子化(NF4 で 3.11GB。`none` = bf16 8.88GB / `bnb-8bit`) |
 | `H3_TE_DEVICE` | (無効) | TE を 2 枚目 GPU へ常駐(例 `cuda:1`。32B TE は 20GB 級、投影 TE なら 8GB 級) |
 | `H3_TE_STREAM` / `H3_TE_DIET` | `0` / `0` | 投影 TE・token_refiner のストリーミングと削減(6GB / 8GB 構成の鍵) |
+| `H3_TOKENIZER_REUSE` | `1` | TE を量子化済みキャッシュから読み直すとき、tokenizer / processor は持っているものを使い回す。group 級は場面ごとに TE を外して読み直すので、従来はそのたびに Hugging Face へ 34 回の問い合わせ(キャッシュの版の確認)が出ていた(RTX 4060 Laptop で 1 場面あたり約 6 秒。回線の往復の時間なので、回線が遅い PC ではもっとかかる)。問い合わせは起動して最初の 1 回だけになる。出力は変わらない。`0` で従来どおり毎回読み直す |
 | `H3_GROUP_STREAM` / `H3_GROUP_STREAM_HOST` | `own` / `auto` | group モードの重み転送方式。`HOST` は搭載 RAM 48GB 未満なら量子化キャッシュのファイルから直接流す(`file`)。Windows は RAM に関係なく常に `file`(ピン留め RAM からの転送が WDDM では極端に遅いため) |
 | `H3_VIDEO_VAE_FP16` | `0` | video VAE を fp16 化(デコードのピークを削減。16GB 以下では必須) |
 | `H3_KEEP_TRANSFORMER` | `0` | transformer 常駐で再ロード固定費を撤廃 |
