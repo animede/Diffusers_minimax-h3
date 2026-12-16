@@ -5212,9 +5212,27 @@ class MiniMaxH3Runner:
             logger.info("vae.decoder: tile batch %d for this decode (%d tiles per clip -> %d passes per clip, %d blocks resident, "
                         "H3_VAE_TILE_BATCH=%s)", n, tiles, -(-int(tiles) // n), resident_blocks, H3_VAE_TILE_BATCH)
 
+    def _release_vae_streamer(self, reason: str) -> None:
+        """video VAE のデコーダの流し役を片付ける(フックを外し、ピン留めやファイルの読み手を返す)。無ければ何もしない。
+
+        流し役(BlockStreamer / FileBlockStreamer / SplitDecoder / ResidentLoader)は、作ったときの VAE のブロックに
+        フックを掛けて原本を持つ。VAE を捨てる(`_free_vaes`)ときに残すと、読み直した VAE では「流し役はもうある」と
+        判断されて作られず(`_vae_stream_move` / `_vae_ensure_file_streamer`)、ブロックに重みが届かないままデコードに
+        入って失敗し続ける。捨てたはずの VAE と、ピン留めした写し(最大 4.5GiB)も、流し役が握ったまま残る。
+        """
+        streamer = getattr(self, "_vae_streamer", None)
+        if streamer is None:
+            return
+        try:
+            logger.info("vae.decoder: block streamer released (%.2f GiB, %s)", streamer.release(), reason)
+        except Exception:  # noqa: BLE001  片付けに失敗しても、古い流し役は残さない
+            logger.exception("vae.decoder: block streamer release failed (%s); dropping it anyway", reason)
+        self._vae_streamer = None
+        self._vae_streamer_transient = False
+
     def _vae_stream_move(self, device) -> None:
         """video VAE のデコーダブロックは常にホスト(ピン留め)に置き、残り(encoder、デコーダの入出力層、
-        audio_vae)だけを device へ動かす。ストリーマは初回に作ってプロセス中は持ち続ける。"""
+        audio_vae)だけを device へ動かす。ストリーマは初回に作り、VAE を捨てる(`_free_vaes`)まで持ち続ける。"""
         from core import blockstream
 
         vae = self._pipe.vae
@@ -7778,6 +7796,9 @@ class MiniMaxH3Runner:
         """
         if not self._vae_loaded:
             return
+        # デコーダの流し役は、これから捨てる VAE のブロックに付いている。先に片付ける(残すと、読み直した VAE に
+        # 流し役が作られない。`_release_vae_streamer` の docstring 参照)
+        self._release_vae_streamer("vae freed")
         if getattr(self._pipe, "vae", None) is not None:
             del self._pipe.vae
             self._pipe.vae = None
