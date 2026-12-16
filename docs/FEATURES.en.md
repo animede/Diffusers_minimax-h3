@@ -698,8 +698,18 @@ streaming source is not pinned either (the fp16 copy is used as is). The int8 we
   - Output: for all three scenes the sha256 of the mp4 file equals the one before the change (including the third scene, which has
     the same prompt and seed as the first and reuses the reference encode). With tile batching on as well, a scene that reuses the
     encode and one that computes it also produce the same file.
-  - Not yet verified on a real 8GB Windows PC. Expected from its logs: about 11 s per following scene (5.9 s of requests + about
-    5 s of reference-image encode).
+  - On a real PC (2026-12-16; RTX 4060 Laptop 8GB / 16GB RAM, Windows 11, lite; on a 65 W supply where the GPU draws about 35 W;
+    measured together with tile-batched decode, against the unchanged settings in the same run): "other" time of a following
+    scene 24.8 -> 13.5 s (13.5 in both scenes). TE reload 11.5 -> 5.5 s (Hub requests 35 / 6.0 s -> 1 / 0.2 s), the VAE window
+    for the references 6.2 -> 0.8 s. That is the roughly 11 s expected from the logs (5.9 s of requests + about 5 s of
+    reference-image encode). Total of a following scene 214.8 -> 192.7 s (decode 53.8 -> 43.0 s; the unchanged decode of this
+    run is a value affected by free RAM). "Other" time of the first scene after start-up: 37.9 -> 31.8 s.
+  - Output on the real PC: the frame samples (3 frames per scene) are the same files as those of the same prompts made that
+    morning with tile-batched decode alone, for all three scenes (including the two that reuse the reference encode). The
+    morning run did not record the sha256 of the mp4 files, so the mp4 files themselves were not compared. The frame samples of
+    the unchanged settings equal the morning's (deterministic on this PC too). Note that the tile batch size is chosen per
+    scene (on this PC 4 in the first scene after start-up, 3 from the next scene on), so with the same prompt and seed, scenes
+    decoded with different batch sizes differ at rounding level.
   - Not included: the TE weight load itself (5.5 s on the 4060 Laptop, 0.7 s on the dev PC). It reads the 2.85 GiB cache and puts
     it on the GPU; then STREAM replaces the 1.90 GiB of language layers with file streaming and DIET moves the 0.72 GiB embedding
     table back to the CPU, so only 0.24 GB (mostly the vision side) stays on the GPU. Loading only what is needed would shorten it, but it
