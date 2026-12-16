@@ -660,7 +660,17 @@ streaming source is not pinned either (the fp16 copy is used as is). The int8 we
     8 bits: PSNR 66.6 dB, 1.4% of values differ, by at most 1 level; 95 dB in fp32, i.e. the same computation; smaller than the
     fp16-vs-fp32 difference itself, 63.3 dB). The mp4s differ by 43.5 dB from each other, because x264 amplifies 1-level
     differences; that is below the codec's own error (40.2 dB).
-  - Not yet verified on a real 8GB Windows PC. `H3_VAE_TILE_BATCH=0` restores the previous behaviour.
+  - On a real PC (2026-12-16; RTX 4060 Laptop 8GB / 16GB RAM, Windows 11, lite; on a 65 W supply where the GPU draws about 35 W):
+    the ref2va 768x448 5 s decode took 42.9 / 48.6 / 43.0 s (batches of 4 for the first scene = 4.2 GiB of usable VRAM, 3 from the
+    next scene on = 4.0 GiB; no resident blocks either way). One at a time took 72.7 / 43.0 s in the same session and 43 to 115 s
+    over 11 runs on that PC so far (mean 71 s). It took 42.9 s even when free RAM was below the streamed weights (budget 3.8 GiB
+    < 4.5 GiB). With batches of 3 and a file that cannot be opened cached (less than 5.5 GiB free), the 8 tiles split 3+3+2 and
+    the 2-tile pass is read-bound: 48.6 s (batches of 4 would hide it). Peak dedicated GPU memory is 5871 to 6187 MiB, the same as
+    one at a time (5861 to 6101 MiB); shared memory is the same too (1689 MiB). t2va 768² 5 s does not change (84.4 -> 86.1 s;
+    resident 15 -> 10, batches of 4; it was compute-bound already) but its peak dedicated memory drops from 7119 to 6801 MiB.
+    The estimate of 0.2 GiB per extra tile matches the real PC (5 resident + one at a time 5861 MiB, 0 resident + batches of 4
+    5871 MiB). The sample frames show the same picture as one at a time.
+  - `H3_VAE_TILE_BATCH=0` restores the previous behaviour.
 - The quantized cache is built beforehand with `scripts/prepare_lowvram.py` (fetches the bf16 shards one at a time,
   quantizes and deletes them; fine with 16 GB RAM). Ref2VA / Ref2I use a different set of weights, `transformer_ref/`
   (66 GB, every shard differs from `transformer`), so `--ref` also builds `transformer_ref_int8` (+32 GB). Until
