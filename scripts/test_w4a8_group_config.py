@@ -29,6 +29,21 @@ assert r.H3_W4A8_GROUP_EXPERIMENT and r.H3_PRUNED and r.H3_GROUP_STREAM_HOST == 
 assert r.H3_FF_CHUNK == 2048, "明示した H3_FF_CHUNK が上書きされた"
 """, H3_PROFILE="lite", H3_FF_CHUNK="2048")
 
+    def test_lite_profile_reuses_the_reference_image_encode(self):
+        """2026-12-16: lite は参照画像の VAE エンコードを使い回す(MV は全場面で同じ画像)。明示した 0 は上書きしない。
+        ほかの級の既定は変えない。"""
+        self.run_case("""
+from core import profile
+assert profile.NAMED_TIERS["lite"]()["H3_REF_LATENT_CACHE"] == "1"
+assert all("H3_REF_LATENT_CACHE" not in env for _, _, env in profile.TIERS)
+assert "H3_REF_LATENT_CACHE" not in profile.NAMED_TIERS["w4a8"]()
+from core import runner as r
+assert r.H3_REF_LATENT_CACHE is True, "lite の級の使い回しが runner に入っていない"
+""", H3_PROFILE="lite")
+        self.run_case("from core import runner as r; assert r.H3_REF_LATENT_CACHE is False, '明示した 0 が上書きされた'",
+                      H3_PROFILE="lite", H3_REF_LATENT_CACHE="0")
+        self.run_case("from core import runner as r; assert r.H3_REF_LATENT_CACHE is False")
+
     def test_default_keeps_experiment_disabled(self):
         self.run_case("from core import runner as r; assert not r.H3_W4A8_GROUP_EXPERIMENT")
 

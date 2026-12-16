@@ -691,6 +691,20 @@ H3_TE_PREQUANT_DIR = Path(
 # 従来経路で動作を続ける (ディスクを埋めてシステムを巻き添えにしないため)。
 H3_TE_PREQUANT_MIN_FREE_GB = float(os.environ.get("H3_TE_PREQUANT_MIN_FREE_GB", "25"))
 
+# `H3_TOKENIZER_REUSE`(既定 1、2026-12-16): TE を量子化済みキャッシュから読み直すとき、tokenizer / processor は
+# パイプが持っているものをそのまま使う(`_ensure_tokenizer_processor`)。
+#
+# 動機(実測): group 級は場面ごとに TE を外して読み直す(`_free_text_encoder(force=True)` → デコードの後に
+# `_load_text_encoder`)。そのたびに `load_components(names=["tokenizer", "processor"])` も呼んでいたが、名前を
+# 指定した `load_components` は持っていても読み直すので、毎回 Hugging Face へ 34〜35 回の問い合わせ(キャッシュの
+# 版の確認)が出ていた。RTX 4060 Laptop で 1 場面あたり 5.9〜6.1 秒、開発機で 4.8〜5.1 秒。回線が遅い・切れている
+# PC では、その分だけ場面ごとに待つ。
+# tokenizer / processor は H3 のもの(どの TE の構成でも同じ。`_load_text_encoder_proj` の docstring 参照)で、
+# `_free_text_encoder()` も `unload_all()` もパイプから外さず、エンジンはこれらに書き込まない。だから 2 回目以降は
+# 同じ中身を読み直していただけで、使い回しても出力は 1 ビットも変わらない。起動して最初の 1 回は、従来どおり読む。
+# `H3_TOKENIZER_REUSE=0` で、毎回読み直す従来の動きに戻る。
+H3_TOKENIZER_REUSE = os.environ.get("H3_TOKENIZER_REUSE", "1").strip() != "0"
+
 # EXPERIMENTAL, opt-in. "" (既定) は無効 -- 以下のブロックは1バイトも既存挙動に触れない。
 #
 # 動機: TE (Qwen3-VL-32B, NF4 で 21.02GB / H3_TE_PRUNE 併用で 17.45GB) と transformer
@@ -6943,6 +6957,18 @@ class MiniMaxH3Runner:
         設定切替時に古い重みを読む事故が起きる。名前に設定を埋めて構造的に防ぐ)。"""
         return H3_TE_PREQUANT_DIR / f"te_{TE_QUANT}_prune{int(H3_TE_PRUNE)}"
 
+    def _ensure_tokenizer_processor(self) -> bool:
+        """tokenizer / processor を、パイプがまだ持っていないときだけ読む。読んだら True。
+
+        名前を指定した `load_components` は、持っていても Hub へ確認しに行って読み直す(1 回で 34〜35 回の
+        問い合わせ)。group 級は場面ごとに TE を読み直すので、その分が毎場面に乗っていた(`H3_TOKENIZER_REUSE` の
+        コメント参照)。`H3_TOKENIZER_REUSE=0` のときは、従来どおり毎回読む。
+        """
+        if H3_TOKENIZER_REUSE and all(getattr(self._pipe, name, None) is not None for name in ("tokenizer", "processor")):
+            return False
+        self._pipe.load_components(names=["tokenizer", "processor"])
+        return True
+
     def _load_te_from_prequant(self, cache_dir: Path, progress: ProgressState | None = None) -> bool:
         """量子化済みキャッシュから TE を読む。成功したら True。
 
@@ -6969,8 +6995,8 @@ class MiniMaxH3Runner:
             logger.exception("量子化済み TE キャッシュの読み込みに失敗、通常経路へフォールバック: %s", cache_dir)
             return False
         # tokenizer/processor はキャッシュ対象外(小さく、量子化とも無関係)なので
-        # 通常どおりロードする。text_encoder だけを差し替える。
-        self._pipe.load_components(names=["tokenizer", "processor"])
+        # 通常どおりロードする(持っていれば使い回す)。text_encoder だけを差し替える。
+        self._ensure_tokenizer_processor()
         self._pipe.text_encoder = te
         self._text_encoder_loaded = True
         logger.info(
@@ -7472,9 +7498,9 @@ class MiniMaxH3Runner:
                 except Exception:  # noqa: BLE001
                     logger.exception("text_encoder (H3_TE_PROJ) quantized cache could not be written: %s", cache_dir)
                     self._te_proj_cache_files = []
-        # tokenizer/processor は H3 のもの (通常ロード経路と同一) -- text_encoder だけ
-        # 4B に差し替える。
-        self._pipe.load_components(names=["tokenizer", "processor"])
+        # tokenizer/processor は H3 のもの (通常ロード経路と同一。持っていれば使い回す) --
+        # text_encoder だけ 4B に差し替える。
+        self._ensure_tokenizer_processor()
         self._pipe.text_encoder = te
         self._text_encoder_loaded = True
         logger.info(

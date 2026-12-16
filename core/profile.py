@@ -61,12 +61,16 @@ TIERS = (
 #         (docs/w4a8-file-streaming-20261130.md、2026-11-30 に A4000 で RAM 8〜16GB 制限・VRAM 5GB 上限で実測)。
 #         キャッシュは scripts/convert_kijai_w4a8.py / scripts/convert_comfy_vae_fp16.py で作る(公開済みの小さい重みから)。
 #         H3_LEAN_BLOCK=0 が条件(省メモリ版のブロック処理が枝刈り版に未対応)。
+#         H3_REF_LATENT_CACHE=1(2026-12-16): 参照画像の VAE エンコードの結果を 1 つだけ覚えておき、同じ画像・同じ大きさの
+#         次の場面で使い回す。MV は全場面で同じキャラクター画像を参照にするので、2 場面目から毎回効く(RTX 4060 Laptop で
+#         1 場面あたり約 5 秒)。覚えるのは CPU 上の数 MB で、出力は使い回さないときと 1 ビットも変わらない。
 def _lite_env() -> dict:
     env = {
         **_16GB, "H3_TE_STREAM": "1", "H3_TE_DIET": "1",
         "H3_PRUNED": "1", "H3_PRUNED_QUANT": "ck-w4a8", "H3_TRANSFORMER_QUANT": "ck-w4a8",
         "H3_W4A8_GROUP_EXPERIMENT": "1", "H3_GROUP_STREAM": "own", "H3_GROUP_STREAM_HOST": "file",
         "H3_GROUP_STREAM_UNITS": "block", "H3_LEAN_BLOCK": "0", "H3_FF_CHUNK": "1024",
+        "H3_REF_LATENT_CACHE": "1",
     }
     env.update(_fp16_vae_env())
     return env
