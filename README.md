@@ -141,7 +141,7 @@ venv/bin/pip install torchao==0.17.0
 
 ### Windows
 
-依存パッケージは Windows 用の wheel がそろっています(torch 2.9.0+cu128 は PyTorch の index から、torchao は PyPI の純 Python wheel、bitsandbytes / av / psutil は PyPI の Windows wheel)。コンパイラや Visual Studio Build Tools は不要です。SageAttention は Windows 向けのビルドが無いため使わず、起動時に `H3_PROFILE=auto` が `H3_ATTN_BACKEND=default`(SDPA)を自動で入れます。コード側の OS 依存(RAM の取得、ファイルの先読み指示、一時ファイルの置き場所、内蔵 LLM の子プロセス)は Windows 用に分岐済みです。Hugging Face のキャッシュは Windows では symlink を使わない設定(`HF_HUB_DISABLE_SYMLINKS=1`)を自動で入れます(開発者モードが OFF の PC で初回ダウンロード中に `WinError 1314` で止まる huggingface_hub の競合を避けるため。ディスク使用量は変わりません)。
+依存パッケージは Windows 用の wheel がそろっています(torch 2.9.0+cu128 は PyTorch の index から、torchao は PyPI の純 Python wheel、bitsandbytes / av / psutil は PyPI の Windows wheel)。コンパイラや Visual Studio Build Tools は不要です。SageAttention(量子化した attention)は、`scripts\install.bat` が woct0rdho 氏のビルド済み wheel と triton-windows を入れます(`-NoSage` で外せる)。RTX 40 / 50 系では起動時に小さな試し計算をして、通れば使います(RTX 4060 Laptop でデノイズが約 4 割短くなり、絵は同等)。それ以外の GPU・入っていないとき・試し計算が通らないときは、自動で `H3_ATTN_BACKEND=default`(SDPA)になります。**前から入れている PC は、`git pull` のあと `scripts\install.bat` をもう一度実行すると入ります**。コード側の OS 依存(RAM の取得、ファイルの先読み指示、一時ファイルの置き場所、内蔵 LLM の子プロセス)は Windows 用に分岐済みです。Hugging Face のキャッシュは Windows では symlink を使わない設定(`HF_HUB_DISABLE_SYMLINKS=1`)を自動で入れます(開発者モードが OFF の PC で初回ダウンロード中に `WinError 1314` で止まる huggingface_hub の競合を避けるため。ディスク使用量は変わりません)。
 
 必要なもの: Python 3.12(`py -3.12` で呼べること)、git、CUDA 12.8 系に対応した NVIDIA ドライバ。`ffmpeg` は任意(ギャラリーの連結用)。git や Python が無い場合は winget で入れる(入れたあと PowerShell を開き直す):
 
@@ -185,9 +185,9 @@ py -3.12 -m venv venv
 
 > Windows の実機状況(2026-11-20): Windows 11 + RTX 4060 Laptop 8GB / RAM 16GB、Windows 10 + RTX 3050 6GB と RTX 3060 12GB(入門機 i3-10105 / RAM 32GB)で、インストール → `prepare_lowvram.py` → 起動 → 生成(30 ステップ・turbo 4 ステップ)まで確認済み。時間は上の「[Windows 実機の実測](#windows-実機の実測)」。Windows 固有の対処として、HF キャッシュの symlink 無効化、原本シャードの削除の再試行、実行ポリシーを回避する `.bat`、VRAM の自動上限(カード容量 − 1.2GB)、ピン留め RAM を使わず常にファイルから流す、デコーダの常駐判定で物理の空きを見る、を入れてある(経緯は [docs/FEATURES.md](docs/FEATURES.md))。タスクマネージャの読み方: 専用 GPU メモリはサーバが報告するピークより大きく見える(torch が抱えるプールと表示の分を含む)。共有 GPU メモリはストリーミング用にピン留めした RAM で、1.5〜2GB 程度が正常。生成中に共有が 4GB 以上へ増え続けるなら VRAM があふれて退避しており極端に遅くなる(最新版では起きないはず。起きたら Issue へ)。同じ方式の画像サーバ [minimax-h3-image-server](https://github.com/animede/minimax-h3-image-server) は Windows 11 + RTX 3050 で生成まで確認済み。問題があれば [Issues](https://github.com/animede/Diffusers_minimax-h3/issues) へ。
 
-### SageAttention(任意、既定で有効。Linux のみ)
+### SageAttention(任意、既定で有効。Linux はビルドが要る)
 
-既定の `H3_ATTN_BACKEND=sage` を使うには sm_120 向けのビルドが要る(Linux 向けの事前ビルド wheel は無い)。**ビルドしない場合は `H3_ATTN_BACKEND=default` を指定して起動する**(デノイズが約 12% 遅くなるだけで機能に影響はない)。
+既定の `H3_ATTN_BACKEND=sage` を使うには、Linux ではビルドが要る(事前ビルドの wheel は無い。Windows は install がビルド済み wheel を入れる。上の「Windows」)。入っていなければ、起動時に自動で `H3_ATTN_BACKEND=default`(SDPA)になる(sm_120 でデノイズが約 12% 遅くなるだけで、機能に影響はない)。sage を自動で使うのは、実機で確かめた sm_120(RTX 50 系)と sm_89(RTX 40 系)だけ。`scripts/build_sageattention.sh` は sm_120 向けに書いてあるので、Linux の RTX 40 系で使うなら `TORCH_CUDA_ARCH_LIST` を自分の GPU に合わせてビルドする(未確認)。
 
 ```bash
 CUDA_HOME=/usr/local/cuda-12.8 scripts/install.sh --sage     # または scripts/build_sageattention.sh
@@ -433,7 +433,7 @@ powershell -ExecutionPolicy Bypass -File .\run.ps1
 | `H3_KEEP_TRANSFORMER` | `0` | transformer 常駐で再ロード固定費を撤廃 |
 | `H3_PRUNED` / `H3_PRUNED_QUANT` | `0` / `int8wo` | ref2va の transformer_ref を AdaLN-pruned 版で読む(`H3_TRANSFORMER_QUANT=int8` 併用必須)と、その量子化方式 |
 | `H3_CACHE` / `H3_CACHE_THRESHOLD` | `fbc` / `0.05` | FirstBlockCache(デノイズ -25%。int8+SDPA 軌道では不発の実測あり) |
-| `H3_ATTN_BACKEND` | `sage` | sage は sm_120 専用ビルド。**それ以外の GPU は `default`(SDPA)必須** |
+| `H3_ATTN_BACKEND` | `sage` | 未指定なら、sage が使えないとき(未インストール、sm_120 / sm_89 以外、起動時の試し計算が通らない)は自動で `default`(SDPA)になる。明示すればその値のまま |
 | `H3_VRAM_LIMIT_GB` | (なし) | このプロセスが確保できる VRAM の上限(GB)。**Windows では未指定なら自動で「カード容量 − 1.2GB」**(`H3_VRAM_AUTO_CAP_MARGIN_GB`)。Windows の torch はプールが膨らんだまま返せず、6GB のカードでは物理 VRAM を越えて退避し極端に遅くなるため、上限で膨らみを止める(上限に当たると未使用の区画を返して再利用する)。6GB のカード(上限 4.8GB)でも 1024²・5 秒まで収まる(A4000 の模擬でピーク 3.5GB)。上限を越える要求は退避で延々と遅くなる代わりに OOM になる。無効にするにはカード容量以上の値(例 `99`)を指定 |
 | `H3_GPU_POOL_DEFRAG` | `auto` | デコードの直前に GPU に残っている実体(約 1.2GB)を CPU へ退避 → torch のプールを全部返す → 戻す(`auto` = Windows のみ。Windows の torch はプールが膨らんだまま返せず、6GB のカードでデコード中に退避して極端に遅くなるため)。`1` / `0` |
 | `H3_VAE_DECODER_RESIDENT` | `auto` | file ストリーミングのデコードで、空き VRAM に入るぶんだけ VAE デコーダ(36 ブロック、4.5GB)をデコードの間 GPU に置き、残りをファイルから流す(置いた分だけ毎パスの転送が減る。出力は同じ)。A4000 の模擬: 8GB 上限で 30/36 ブロック常駐、768² のデコード 86 → 34 秒(ピーク 6.2GB)、6GB 上限で 15/36、デコード 51 秒(ピーク 4.2GB)。`1` で全部強制、`0` で無効。余裕は `H3_VAE_DECODER_RESIDENT_MARGIN_GB`(既定 Linux 1.0、Windows 2.5。Windows の torch はプールが膨らむため) |

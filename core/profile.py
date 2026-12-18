@@ -15,8 +15,9 @@ DEVICE 定義の直後)。入れ方は `os.environ.setdefault` なので、明�
 - `H3_PROFILE=off`: 何もしない。
 
 級の中身は README の「VRAM 級別の起動例」と同じ(group 級は turbo LoRA も既定で ON、下の _TURBO 参照)。別途、`H3_ATTN_BACKEND` が未指定で既定の sage が
-使えない(sm_120 以外、または sageattention 未インストール)ときは `default`(SDPA)に落とす
-(これはプロファイルの手動/自動に関わらず、未指定のときだけ)。
+使えない(sageattention 未インストール、確かめていない世代の GPU、または起動時の試し計算が通らない)ときは `default`(SDPA)に
+落とす(これはプロファイルの手動/自動に関わらず、未指定のときだけ。`attn_fallback_reason()`)。sage を使うのは sm_120(RTX 50 系)と
+sm_89(RTX 40 系。2026-12-19 に RTX 4060 Laptop で確認: デノイズ −42%、絵は同等)。
 """
 from __future__ import annotations
 
@@ -27,6 +28,51 @@ import os
 import torch
 
 logger = logging.getLogger("minimax_h3.profile")
+
+# sage(SageAttention)を既定で使う GPU の世代。実機で速さと絵を確かめたものだけ:
+#   sm_120(RTX 50 系): 自前ビルド(scripts/build_sageattention.sh)。2026-08-05 から既定。
+#   sm_89(RTX 40 系): Windows は woct0rdho の wheel(scripts/install.ps1 が入れる)。RTX 4060 Laptop・lite で
+#     デノイズ 106 → 62 秒(−42%)、絵は同等、VRAM は増えない(2026-12-19、creator-studio の lowvram_bench --attn)。
+# sm_86(RTX 30 系)は sageattn() が Triton 版を選び、開発機の計測では SDPA より遅かったので対象外のまま。
+SAGE_ARCHS = ((12, 0), (8, 9))
+SAGE_PROBE_MAX_ERR = 0.1      # 試し計算で SDPA との差(最大)がこれ以上なら使わない。実測は sm_120 で 0.010、sm_89 で 0.025
+
+
+def sage_probe() -> str:
+    """sageattention をこの GPU で 1 回動かし、PyTorch 標準(SDPA)の答えと比べる。使えるなら空文字、使えないなら理由。
+    wheel が GPU の世代や torch の版に合っていないと、読み込みは通っても `sageattn()` を呼んだ所で初めて落ちる
+    (no kernel image / DLL の読み込み失敗)。最初の生成の途中で落ちるより、起動時に SDPA へ落とす。使う VRAM は数十 MB。"""
+    try:
+        import sageattention
+
+        g = torch.Generator(device="cuda").manual_seed(0)
+        q, k, v = (torch.randn(1, 8, 4096, 128, device="cuda", dtype=torch.bfloat16, generator=g) for _ in range(3))
+        ref = torch.nn.functional.scaled_dot_product_attention(q, k, v)
+        out = sageattention.sageattn(q, k, v, tensor_layout="HND")
+        torch.cuda.synchronize()
+        err = (out.float() - ref.float()).abs().max().item()
+        ok = bool(torch.isfinite(out).all())
+        del q, k, v, ref, out
+        torch.cuda.empty_cache()
+        if not ok or not err < SAGE_PROBE_MAX_ERR:
+            return f"試し計算の答えが SDPA から離れています(最大 {err:.3f})"
+        return ""
+    except Exception as e:  # noqa: BLE001 -- 何で落ちても SDPA で動かす
+        return f"{type(e).__name__}: {e}"[:200]
+
+
+def attn_fallback_reason(cap: tuple, has_sage: bool, probe=sage_probe) -> str:
+    """`H3_ATTN_BACKEND` が未指定のとき、sage をやめて SDPA に落とす理由(sage を使うなら空文字)。
+    sm_120 は今までどおり、入っていれば確かめずに使う(検証済みの経路を変えない)。それ以外の確認済みの世代は、試し計算が通ったときだけ。"""
+    if not has_sage:
+        return "sageattention 未インストール"
+    cap = tuple(cap)
+    if cap == (12, 0):
+        return ""
+    if cap not in SAGE_ARCHS:
+        return f"sm_{cap[0]}{cap[1]} は sage の対象外(確認済みは sm_89 / sm_120)"
+    why = probe()
+    return f"sm_{cap[0]}{cap[1]} で sageattention が動きません({why})" if why else ""
 
 # これらのどれかが環境にあれば「手動」(auto は何も入れない)
 MAIN_KNOBS = (
@@ -206,15 +252,15 @@ def apply() -> dict:
                 os.environ[k] = v
                 info["applied"][k] = v
 
-    # 既定の sage は sm_120 専用ビルド。使えない環境で未指定なら SDPA に落とす(手動/自動を問わない)。
+    # 既定の sage が使えない環境で未指定なら SDPA に落とす(手動/自動を問わない)。
     if "H3_ATTN_BACKEND" not in os.environ:
         cap = torch.cuda.get_device_capability(0)
         has_sage = importlib.util.find_spec("sageattention") is not None
-        if cap != (12, 0) or not has_sage:
+        why = attn_fallback_reason(cap, has_sage)
+        if why:
             os.environ["H3_ATTN_BACKEND"] = "default"
             info["applied"]["H3_ATTN_BACKEND"] = "default"
-            info["attn_reason"] = (f"sm_{cap[0]}{cap[1]} は sage の対象外" if cap != (12, 0)
-                                   else "sageattention 未インストール")
+            info["attn_reason"] = why
 
     if info["mode"] in ("auto", "forced"):
         logger.info("H3_PROFILE=%s: 総 VRAM %.1fGB -> %s 級、設定 %s%s%s", requested, total_gb, info["tier"],

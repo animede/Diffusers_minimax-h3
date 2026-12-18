@@ -10,8 +10,8 @@
 # - venv はリポジトリ直下の venv/ に作る(既にあればそのまま使う)。
 # - torch は cu128 wheel を使う(requirements.txt の --extra-index-url)。
 # - diffusers は検証済みコミット f37ab93 に固定(requirements.txt を参照)。
-# - SageAttention は既定では入れない。sm_120 以外のカードでは使えないので、
-#   入れないときは H3_ATTN_BACKEND=default で起動する。--sage を付けると
+# - SageAttention は既定では入れない(Linux 向けのビルド済み wheel が無い。Windows は scripts/install.ps1 が
+#   ビルド済み wheel を入れる)。入っていないときは、起動時に自動で H3_ATTN_BACKEND=default になる。--sage を付けると
 #   third_party/wheels/ にビルド済み wheel があればそれを、無ければ
 #   scripts/build_sageattention.sh でソースビルドする(CUDA_HOME が必要)。
 set -euo pipefail

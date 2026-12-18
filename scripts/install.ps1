@@ -3,16 +3,25 @@
 #
 #   .\scripts\install.bat             # venv + torch (CUDA 12.8) + requirements.txt   (runs this script with -ExecutionPolicy Bypass)
 #   .\scripts\install.bat -LocalLLM   # also fetch the prebuilt llama-server.exe for the built-in LLM
+#   .\scripts\install.bat -NoSage     # skip SageAttention (see below)
 #
 # - Needs Python 3.12 (py launcher) and git. No compiler. If missing:
 #     winget install --id Git.Git -e --source winget
 #     winget install --id Python.Python.3.12 -e --source winget
 # - torch / torchvision / torchaudio come from the PyTorch cu128 index (PyPI's Windows torch is CPU-only).
 #   torchao uses PyPI's pure-Python wheel (0.17.0); the C++ extensions are not needed.
-# - SageAttention has no Windows build and is skipped; H3_PROFILE=auto sets H3_ATTN_BACKEND=default at startup.
+# - SageAttention (quantized attention) is installed from woct0rdho's prebuilt Windows wheel, together with triton-windows
+#   (its import needs triton). On an RTX 4060 Laptop it cut denoise by about 40% with the same picture (2026-12-19).
+#   The server uses it only on GPU generations it was checked on (RTX 40 / 50 series) and only if a small test
+#   attention passes at startup; otherwise it sets H3_ATTN_BACKEND=default by itself. So a failed install here is
+#   not fatal: the script warns and goes on. The wheel is pinned to torch 2.9 + CUDA 12.8 (the torch line below);
+#   change both together.
 param(
-    [switch]$LocalLLM
+    [switch]$LocalLLM,
+    [switch]$NoSage
 )
+$SageWheel = "https://github.com/woct0rdho/SageAttention/releases/download/v2.2.0-windows.post6/sageattention-2.2.0+cu128torch2.9.1.post6-cp310-abi3-win_amd64.whl"
+$SageTriton = "triton-windows<3.6"   # the triton-windows series for torch 2.9
 $ErrorActionPreference = "Stop"
 Set-Location -Path (Join-Path $PSScriptRoot "..")
 
@@ -46,6 +55,17 @@ if ($LASTEXITCODE -ne 0) { throw "torch install failed" }
 Write-Host "==> requirements.txt"
 & $python -m pip install -r requirements.txt
 if ($LASTEXITCODE -ne 0) { throw "requirements.txt install failed" }
+
+if ($NoSage) {
+    Write-Host "==> SageAttention: skipped (-NoSage)"
+} else {
+    Write-Host "==> SageAttention (prebuilt Windows wheel) + triton-windows"
+    & $python -m pip install $SageTriton
+    if ($LASTEXITCODE -eq 0) { & $python -m pip install $SageWheel }
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "SageAttention was not installed (see the pip output above). The server still works: it falls back to PyTorch's own attention (slower denoise). Run scripts\install.bat again to retry."
+    }
+}
 
 if ($LocalLLM) {
     Write-Host "==> built-in LLM: fetching the prebuilt llama-server.exe"

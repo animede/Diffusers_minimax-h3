@@ -15,12 +15,18 @@ if torch.cuda.is_available():
 import diffusers, transformers, torchao  # noqa: E402,E401
 
 print("diffusers", diffusers.__version__, "| transformers", transformers.__version__, "| torchao", torchao.__version__)
-try:
-    import sageattention  # noqa: F401
+import importlib.util  # noqa: E402
 
-    print("sageattention: installed (H3_ATTN_BACKEND=sage, sm_120 only)")
-except ImportError:
-    print("sageattention: not installed -> H3_ATTN_BACKEND=default (set automatically by H3_PROFILE=auto)")
+if importlib.util.find_spec("sageattention") is None:
+    print("sageattention: not installed -> H3_ATTN_BACKEND=default (set automatically at startup)")
+elif not torch.cuda.is_available():
+    print("sageattention: installed (not checked: CUDA is not available)")
+else:
+    from core import profile  # noqa: E402
+
+    why = profile.attn_fallback_reason(torch.cuda.get_device_capability(0), True)   # the same check the server runs at startup
+    print("sageattention: installed, works on this GPU -> H3_ATTN_BACKEND=sage" if not why
+          else f"sageattention: installed but not used -> H3_ATTN_BACKEND=default ({why})")
 import shutil  # noqa: E402
 
 ff = shutil.which("ffmpeg") and shutil.which("ffprobe")
