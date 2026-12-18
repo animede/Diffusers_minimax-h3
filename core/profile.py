@@ -65,12 +65,15 @@ TIERS = (
 #         次の場面で使い回す。MV は全場面で同じキャラクター画像を参照にするので、2 場面目から毎回効く(RTX 4060 Laptop で
 #         1 場面あたり約 5 秒)。覚えるのは CPU 上の数 MB で、出力は使い回さないときと 1 ビットも変わらない。
 def _lite_env() -> dict:
+    # 2026-12-19: H3_FF_CHUNK 1024 -> 4096 と H3_LORA_FUSE=2(turbo LoRA の加算を GEMM に融合)を既定にした。
+    # RTX 4060 Laptop(Windows、768x448・5 秒)の 3 回の計測で、デノイズ 117〜118 -> 106〜108 秒(-9〜10%)、
+    # GPU 専用の最大 6.8GB 台・共有メモリは増えず、コマは同じ絵(creator-studio の lowvram_bench --compile)。
     env = {
         **_16GB, "H3_TE_STREAM": "1", "H3_TE_DIET": "1",
         "H3_PRUNED": "1", "H3_PRUNED_QUANT": "ck-w4a8", "H3_TRANSFORMER_QUANT": "ck-w4a8",
         "H3_W4A8_GROUP_EXPERIMENT": "1", "H3_GROUP_STREAM": "own", "H3_GROUP_STREAM_HOST": "file",
-        "H3_GROUP_STREAM_UNITS": "block", "H3_LEAN_BLOCK": "0", "H3_FF_CHUNK": "1024",
-        "H3_REF_LATENT_CACHE": "1",
+        "H3_GROUP_STREAM_UNITS": "block", "H3_LEAN_BLOCK": "0", "H3_FF_CHUNK": "4096",
+        "H3_REF_LATENT_CACHE": "1", "H3_LORA_FUSE": "2",
     }
     env.update(_fp16_vae_env())
     return env

@@ -297,7 +297,7 @@ H3_PROFILE=w4a8 venv/bin/python -m uvicorn app:app --host 0.0.0.0 --port 8611
 
 名前でだけ選べる級が 2 つある(`auto` は総 VRAM から選ぶだけで、この 2 つは選ばない)。
 
-- **`lite`**: 枝刈り + comfy-kitchen W4A8 の本体をファイルから流し、fp16 の映像 VAE を使う小さな構成。8〜16GB・RAM 8〜16GB 向け。`H3_LEAN_BLOCK=0` が条件(省メモリ版のブロック処理が枝刈り版に未対応)。キャッシュは `scripts/convert_kijai_w4a8.py` / `scripts/convert_comfy_vae_fp16.py` で作る。`H3_VRAM_LIMIT_GB` で小さいカードを模擬するときは総 VRAM が変わらないので、この級を名前で指定する。参照画像の VAE エンコードの結果は、同じ画像の次のリクエストで使い回す(`H3_REF_LATENT_CACHE=1` をこの級の既定にしている。MV のように同じキャラクター画像で場面を続けて作るとき、2 場面目から参照画像のエンコードを省く(RTX 4060 Laptop で、参照を VAE に通す時間が 6.2 → 0.8 秒)。出力は変わらない。`H3_REF_LATENT_CACHE=0` で外せる)。
+- **`lite`**: 枝刈り + comfy-kitchen W4A8 の本体をファイルから流し、fp16 の映像 VAE を使う小さな構成。8〜16GB・RAM 8〜16GB 向け。`H3_LEAN_BLOCK=0` が条件(省メモリ版のブロック処理が枝刈り版に未対応)。キャッシュは `scripts/convert_kijai_w4a8.py` / `scripts/convert_comfy_vae_fp16.py` で作る。`H3_VRAM_LIMIT_GB` で小さいカードを模擬するときは総 VRAM が変わらないので、この級を名前で指定する。参照画像の VAE エンコードの結果は、同じ画像の次のリクエストで使い回す(`H3_REF_LATENT_CACHE=1` をこの級の既定にしている。MV のように同じキャラクター画像で場面を続けて作るとき、2 場面目から参照画像のエンコードを省く(RTX 4060 Laptop で、参照を VAE に通す時間が 6.2 → 0.8 秒)。出力は変わらない。`H3_REF_LATENT_CACHE=0` で外せる)。 デノイズは FF 分割 4096 + turbo LoRA の融合(`H3_FF_CHUNK=4096` / `H3_LORA_FUSE=2`)が既定で、RTX 4060 Laptop の 768x448・5 秒で 117 → 107 秒(−9%、VRAM の増えはなく、絵は同じ。2026-12-19)。
 - **`w4a8`**: 4bit(ck-w4a8)の MV 用モデルと TE を GPU に常駐させ、FF 分割 + lean block(8192)で 32GB の上限の下に収める。32GB 以上向けで、creator-studio の標準の構成。
 - どちらも `models/vae_fp16`(`scripts/convert_comfy_vae_fp16.py` で作る fp16 の映像 VAE)があれば、それを映像 VAE として読む。無ければ公式の fp32 VAE(`vae_decoder_fp16` のキャッシュ経由)で動く。
 

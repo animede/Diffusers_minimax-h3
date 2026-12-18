@@ -44,6 +44,19 @@ assert r.H3_REF_LATENT_CACHE is True, "lite の級の使い回しが runner に�
                       H3_PROFILE="lite", H3_REF_LATENT_CACHE="0")
         self.run_case("from core import runner as r; assert r.H3_REF_LATENT_CACHE is False")
 
+    def test_lite_profile_speeds_up_denoise(self):
+        """2026-12-19: lite は FF 分割 4096 + LoRA の融合(2)が既定。明示した値は上書きしない。ほかの級の既定は変えない。"""
+        self.run_case("""
+from core import profile
+env = profile.NAMED_TIERS["lite"]()
+assert env["H3_FF_CHUNK"] == "4096" and env["H3_LORA_FUSE"] == "2"
+assert all("H3_LORA_FUSE" not in e for _, _, e in profile.TIERS) and "H3_LORA_FUSE" not in profile.NAMED_TIERS["w4a8"]()
+from core import runner as r
+assert r.H3_FF_CHUNK == 4096 and r.H3_LORA_FUSE == 2, "lite の級の既定が runner に入っていない"
+""", H3_PROFILE="lite")
+        self.run_case("from core import runner as r; assert r.H3_LORA_FUSE == 0, '明示した 0 が上書きされた'",
+                      H3_PROFILE="lite", H3_LORA_FUSE="0")
+
     def test_default_keeps_experiment_disabled(self):
         self.run_case("from core import runner as r; assert not r.H3_W4A8_GROUP_EXPERIMENT")
 
