@@ -1675,6 +1675,14 @@ H3_VAE_TILE_BATCH_MAX = max(1, int(os.environ.get("H3_VAE_TILE_BATCH_MAX", "4").
 # 1 個ずつ 5.09 / 2 個 5.35 / 4 個 5.68 / 8 個 6.25GiB = 増え方は 1 個あたり 0.17〜0.26GiB。RTX 4060 Laptop(Windows)の
 # 専用メモリの最大は 5871 / 6317(4 個)/ 6777 MiB(8 個)で、1 個あたり 0.11〜0.15GiB(プールの余りに入るぶん小さく見える)。
 VAE_TILE_ACT_GIB = 0.2
+# まとめる個数を決めるときだけ、余裕(H3_VAE_DECODER_RESIDENT_MARGIN_GB)に食い込んでよい量(GiB)。既定は Windows 1.5 / ほか 0
+# (= まとめの判定に限って、Windows の余裕を Linux と同じ 1.0GiB として見る)。2026-12-19、RTX 4060 Laptop 8GB / RAM 16GB の MV
+# (768x448、141〜175 コマ): デコード前の空きは 3.8〜4.2GiB で、0 のときは場面ごとに 3・2・1 個ずつに割れて、デコーダ 4.5GiB を
+# SSD から読み直す回数が増え、デコードが 41〜142 秒にばらついた。H3_VAE_TILE_BATCH=4 に固定すると、同じ空き 4.2GiB で 6 場面とも
+# 40〜53 秒、PyTorch の最大 2.9〜3.7GB、共有メモリの増加なし(あふれなし)。12-15 の同じ PC の 4 個ずつの専用メモリの最大は
+# 6317 / 8188 MiB で、まとめた活性はプールの余りに入っていた。
+H3_VAE_TILE_BATCH_RELIEF_GB = float(os.environ.get("H3_VAE_TILE_BATCH_RELIEF_GB", "").strip()
+                                    or ("1.5" if sys.platform == "win32" else "0"))
 if H3_GROUP_STREAM_VAE not in ("auto", "1", "0"):
     raise ValueError(f"H3_GROUP_STREAM_VAE must be 'auto', '1' or '0', got {H3_GROUP_STREAM_VAE!r}")
 H3_GROUP_STREAM_VAE_FREE_GB = float(os.environ.get("H3_GROUP_STREAM_VAE_FREE_GB", "8").strip() or "8")
@@ -2278,7 +2286,8 @@ def vae_tiles_per_clip(vae, latent_shape) -> int:
 
 
 def plan_vae_tile_batch(tiles: int, n_blocks: int, resident_gib: float, per_block_gib: float, setting: str = "auto",
-                        max_batch: Optional[int] = None, tile_act_gib: Optional[float] = None) -> tuple[int, int]:
+                        max_batch: Optional[int] = None, tile_act_gib: Optional[float] = None,
+                        batch_relief_gib: Optional[float] = None) -> tuple[int, int]:
     """file モードのデコードで、(GPU に置くブロック数 k, タイルをまとめる個数 b) を決める。
 
     resident_gib は、1 個ずつ通すときに常駐ブロックへ回せる VRAM(空き − 活性 − 出力 − 余裕)。タイルを 1 個まとめるごとに
@@ -2287,10 +2296,15 @@ def plan_vae_tile_batch(tiles: int, n_blocks: int, resident_gib: float, per_bloc
     最小になる組を選び、同点なら b の小さい方(常駐の多い方)にする。
 
     setting: "auto" / "0"・"1"(まとめない。k は従来の式と同じ)/ "N"(N 個ずつに固定。入らなくても N を守り、k を 0 にする)。
-    max_batch / tile_act_gib を省くと、H3_VAE_TILE_BATCH_MAX / VAE_TILE_ACT_GIB。
+    max_batch / tile_act_gib / batch_relief_gib を省くと、H3_VAE_TILE_BATCH_MAX / VAE_TILE_ACT_GIB / H3_VAE_TILE_BATCH_RELIEF_GB。
+
+    batch_relief_gib: まとめる分の活性だけは、余裕(H3_VAE_DECODER_RESIDENT_MARGIN_GB)のうちこの量まで食い込んでよい
+    (常駐ブロックには使わない)。Windows の余裕 2.5GiB は「デコード中にプールが膨らむ」分の見込みで、まとめた活性はその
+    膨らみの中に入る(下の H3_VAE_TILE_BATCH_RELIEF_GB の実測)。
     """
     max_batch = H3_VAE_TILE_BATCH_MAX if max_batch is None else max_batch
     tile_act_gib = VAE_TILE_ACT_GIB if tile_act_gib is None else tile_act_gib
+    relief = max(0.0, H3_VAE_TILE_BATCH_RELIEF_GB if batch_relief_gib is None else batch_relief_gib)
     tiles, n_blocks = max(1, int(tiles)), max(0, int(n_blocks))
 
     def blocks_for(gib: float) -> int:
@@ -2302,10 +2316,10 @@ def plan_vae_tile_batch(tiles: int, n_blocks: int, resident_gib: float, per_bloc
     best = (blocks_for(resident_gib), 1)
     best_cost = tiles * (n_blocks - best[0])
     for b in range(2, min(tiles, max(1, int(max_batch))) + 1):
-        left = resident_gib - (b - 1) * tile_act_gib
+        left = resident_gib + relief - (b - 1) * tile_act_gib
         if left < 0:
             break
-        k = blocks_for(left)
+        k = blocks_for(min(left, resident_gib))     # 常駐ブロックは、食い込んでよい分を使わない
         cost = -(-tiles // b) * (n_blocks - k)
         if cost < best_cost:
             best, best_cost = (k, b), cost
@@ -5154,7 +5168,9 @@ class MiniMaxH3Runner:
                                                     H3_VAE_TILE_BATCH_MAX)
             # 見積もりの k は上限。実際に載せる間はドライバの空きを見て、活性 + 出力 + 余裕を下回る手前で止める
             # (torch が抱えた領域が断片化で使えない場合の保険。Windows の 6GB で退避して遅くなった)。
-            floor = act_gib + (tile_batch - 1) * VAE_TILE_ACT_GIB + out_gib + H3_VAE_DECODER_RESIDENT_MARGIN_GB
+            # まとめた活性は、余裕のうち H3_VAE_TILE_BATCH_RELIEF_GB までは食い込んでよい(plan_vae_tile_batch と同じ見方)
+            floor = (act_gib + max(0.0, (tile_batch - 1) * VAE_TILE_ACT_GIB - H3_VAE_TILE_BATCH_RELIEF_GB) + out_gib
+                     + H3_VAE_DECODER_RESIDENT_MARGIN_GB)
             if k > 0:
                 resident = filestream.ResidentLoader(
                     blocks[:k], DEVICE, names_root=vae, files=self._vae_cache_files, label="vae.decoder[:%d]" % k,

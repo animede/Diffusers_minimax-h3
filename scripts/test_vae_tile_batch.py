@@ -52,6 +52,7 @@ def sent(tiles: int, plan: tuple) -> int:
 class Plan(unittest.TestCase):
     def test_defaults(self):
         self.assertEqual((r.H3_VAE_TILE_BATCH_MAX, r.VAE_TILE_ACT_GIB), (4, 0.2))
+        self.assertEqual(r.H3_VAE_TILE_BATCH_RELIEF_GB, 1.5 if sys.platform == "win32" else 0.0)
 
     def test_measured_cases(self):
         # RTX 4060 Laptop 8GB(Windows の余裕 2.5GiB): 768x448 は 8 タイル。常駐に回せるのは 0.72GiB(従来は 5 ブロック)
@@ -66,6 +67,30 @@ class Plan(unittest.TestCase):
         self.assertEqual(r.plan_vae_tile_batch(8, 36, 1.5, PER_BLOCK), (7, 4))
         # 上限を 8 にすると、1 クリップを 1 回で通す(H3_VAE_TILE_BATCH_MAX=8)
         self.assertEqual(r.plan_vae_tile_batch(8, 36, 1.5, PER_BLOCK, max_batch=8), (0, 8))
+
+    def test_windows_relief_keeps_four_at_the_border(self):
+        # 2026-12-19、RTX 4060 Laptop(Windows の余裕 2.5GiB)の MV: デコード前の空き 3.8 / 4.0 / 4.2GiB は、常駐に回せる量が
+        # 0.15 / 0.3 / 0.5 前後(空き − 活性 0.5 − 出力 0.6〜0.8 − 余裕 2.5)。食い込みなしでは 1・2・3 個ずつに割れていた
+        self.assertEqual(r.plan_vae_tile_batch(8, 36, 0.15, PER_BLOCK, batch_relief_gib=0), (1, 1))
+        self.assertEqual(r.plan_vae_tile_batch(8, 36, 0.3, PER_BLOCK, batch_relief_gib=0), (0, 2))
+        self.assertEqual(r.plan_vae_tile_batch(8, 36, 0.5, PER_BLOCK, batch_relief_gib=0), (0, 3))
+        # まとめの判定だけ余裕に 1.5GiB 食い込めば、どれも 4 個ずつ(常駐ブロックは、食い込んだ分では増やさない)
+        for gib in (0.15, 0.3, 0.5):
+            k, b = r.plan_vae_tile_batch(8, 36, gib, PER_BLOCK, batch_relief_gib=1.5)
+            self.assertEqual(b, 4, gib)
+            self.assertLessEqual(k * PER_BLOCK, gib + 1e-9, gib)
+        # 余裕まで使い切るような空きでは、まとめない
+        self.assertEqual(r.plan_vae_tile_batch(8, 36, -2.0, PER_BLOCK, batch_relief_gib=1.5), (0, 1))
+        self.assertEqual(r.plan_vae_tile_batch(8, 36, -1.0, PER_BLOCK, batch_relief_gib=1.5), (0, 3))
+
+    def test_relief_never_adds_resident_blocks(self):
+        for tiles in (2, 8, 9, 16):
+            for tenths in range(-20, 60):
+                gib = tenths / 10
+                k, b = r.plan_vae_tile_batch(tiles, 36, gib, PER_BLOCK, batch_relief_gib=1.5)
+                self.assertLessEqual(k * PER_BLOCK, max(gib, 0) + 1e-9, (tiles, gib))
+                if b > 1:                                     # まとめるときだけ、食い込んでよい分の中に収める
+                    self.assertLessEqual(k * PER_BLOCK + (b - 1) * r.VAE_TILE_ACT_GIB, gib + 1.5 + 1e-9, (tiles, gib))
 
     def test_keeps_one_at_a_time_when_the_decoder_fits(self):
         self.assertEqual(r.plan_vae_tile_batch(8, 36, 5.0, PER_BLOCK), (36, 1))        # 置き切れるなら、まとめない
