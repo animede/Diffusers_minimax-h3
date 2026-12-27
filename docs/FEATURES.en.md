@@ -671,6 +671,12 @@ streaming source is not pinned either (the fp16 copy is used as is). The int8 we
     The estimate of 0.2 GiB per extra tile matches the real PC (5 resident + one at a time 5861 MiB, 0 resident + batches of 4
     5871 MiB). The sample frames show the same picture as one at a time.
   - `H3_VAE_TILE_BATCH=0` restores the previous behaviour.
+- 2026-12-27: **ref2va with many references no longer runs out of VRAM on 8GB Windows PCs** (`H3_TE_EXPAND_KV`, `core/teattn.py`; default auto = only on Windows and on PyTorch builds without flash attention).
+  - Cause: transformers passes the grouped heads (GQA) straight to SDPA. Only flash attention computes that without the full matrix, and PyTorch for Windows does not have it.
+    The remaining math path allocates 32 heads x tokens² x 4 bytes: 2.21 GiB per matrix at 4305 tokens, 5.35 GiB at the peak of one attention call. With the heads expanded first it is 0.10 GiB.
+  - Emulated (Linux, flash off, 6.88 GiB cap, four images with a 768 short edge, 512x512): before, both 5 s and 10 s failed with "Tried to allocate 1.99 GiB"; after, both finish (peak 3.99 / 4.36 GB).
+  - Picture difference: with the same seed, 28.0 dB PSNR against the previous math path. Flash and math on Linux already differ by 23.9 dB, so this is rounding amplified by the 4-step generation.
+  - Not verified on a real Windows PC yet (the cause is inferred from the emulation matching the numbers of an RTX 4060 Laptop 8GB error).
 - 2026-12-25: **the video VAE decoder computes in int8** (`H3_VAE_INT8`, `core/vaeint8.py`; default 1 in the 16gb / 8gb / lite tiers, 0 elsewhere).
   - Why: the decoder (a 36-layer ViT, about 2.4B parameters) runs one 256px tile at a time (196 times for 1344x768, 5 s). About 70% of the 82 ms
     per tile was fp16 matrix multiplication, capped by the power limit on an RTX PRO 5000. Batching tiles saves less than 10%.

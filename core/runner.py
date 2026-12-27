@@ -2281,6 +2281,11 @@ def _patch_vae_smallclip_decode() -> None:
 if H3_VAE_SMALLCLIP_FIX:
     _patch_vae_smallclip_decode()
 
+# flash attention の無い PyTorch(Windows)で、参照が多いときにテキストエンコーダが VRAM 不足になるのを防ぐ(core/teattn.py)
+from core import teattn as _teattn  # noqa: E402
+
+_teattn.expand_kv_without_flash()
+
 
 def vae_tiles_per_clip(vae, latent_shape) -> int:
     """このデコードで、1 クリップが何タイルに分かれるか(タイル分割が無効・数えられないときは 1)。"""
