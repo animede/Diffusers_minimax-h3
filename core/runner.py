@@ -182,6 +182,11 @@ MINIMAX_H3_TEXT_ENCODER_LAYER = 50
 
 logger = logging.getLogger("minimax_h3.runner")
 
+# Hugging Face につながらないときも、手元の重みだけで読めるようにする(core/hubenv.py)。
+import core.hubenv as _h3_hubenv  # noqa: E402
+
+_h3_hubenv.list_cached_files_when_unreachable()
+
 MODEL_ID = "MiniMaxAI/MiniMax-H3"
 DEVICE = torch.device("cuda:0")
 CPU = torch.device("cpu")
