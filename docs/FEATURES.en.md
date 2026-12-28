@@ -2191,6 +2191,15 @@ external-command dependency, a realistic alternative is "packet re-muxing via Py
 (implementing full re-encoding of mismatched parameters in PyAV would essentially be
 re-implementing ffmpeg, so this is not recommended).
 
+- 2026-12-28: **generated clips no longer carry faint horizontal steps every 64 rows** (`_mux_mp4()`; test: `scripts/test_mux_mp4.py`).
+  - Cause: PyAV's libx264 compresses each frame in separate bands by default (slice threads). The bands are about 64 rows high (12 of them at
+    768 rows) and their borders are not smoothed. These are not the seams of the VAE tiles (256px). Saving now uses frame threads, at most four to limit RAM.
+  - Measured (RTX PRO 5000, ref2va 768x768, 5 s, the same raw frames, automatic thread count): the step at the band borders went from 1.57 to 1.27
+    out of 256 levels (other rows: 1.21 to 1.20). Quality is the same (PSNR 39.3dB) and the file went from 1.03 to 0.99MB.
+  - Time and RAM (saving 1344x768, 15 s): 1.4 to 1.3 s, 189 to 225MB at most (406MB with an automatic thread count).
+  - The VAE tiles stay as they are. Widening the overlap from 64 to 128 looks the same and makes decoding about 1.5x slower; tiles of 384 or more,
+    or no tiling, break the picture into a 16px grid.
+
 **UI implementation note**: rebuilding all tiles on every selection causes all `<video>`
 elements to be regenerated, producing flicker (noticeable at 95 tiles). Selection state
 should be updated as a **diff** on badges/checkmarks (`updateGallerySelectionUI()`; the

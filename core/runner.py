@@ -11550,6 +11550,11 @@ def _mux_mp4(frames_uint8: np.ndarray, audio_np: np.ndarray, sampling_rate: int,
     vstream.width = frames_uint8.shape[2]
     vstream.height = frames_uint8.shape[1]
     vstream.pix_fmt = "yuv420p"
+    # PyAV の既定(SLICE)だと、x264 は 1 コマを高さ 64 行ほどの帯に分けて別々に圧縮し、帯の境目をならさない。
+    # 画面の端から端まで、薄い横の段差が残る。コマごとに分担する FRAME なら出ない。4 本までにするのは RAM のため
+    # (1344x768・15 秒で、既定より +36MB。本数を任せると +215MB)。速さは変わらない(docs/FEATURES.md)
+    vstream.codec_context.thread_type = "FRAME"
+    vstream.codec_context.thread_count = min(4, os.cpu_count() or 1)
 
     astream = None
     if not mute:
